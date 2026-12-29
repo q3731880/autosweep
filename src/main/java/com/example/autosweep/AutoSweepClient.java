@@ -48,10 +48,11 @@ public class AutoSweepClient implements ClientModInitializer {
                 )
         );
 
-        ClientTickEvents.START_CLIENT_TICK.register(client -> {
-            if (client.player == null || client.level == null) return;
+        ClientTickEvents.START_CLIENT_TICK.register((Minecraft client) -> {
+            LocalPlayer player = client.player;
+            if (player == null || client.level == null) return;
 
-            if (!enabled || client.screen != null || client.player.isSpectator() || client.player.isDeadOrDying()) {
+            if (!enabled || client.screen != null || player.isSpectator() || player.isDeadOrDying()) {
                 stopAutoDrive(client);
                 return;
             }
@@ -62,7 +63,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 return;
             }
 
-            if (client.player.isShiftKeyDown()
+            if (player.isShiftKeyDown()
                     || client.options.keyDown.isDown()
                     || client.options.keyLeft.isDown()
                     || client.options.keyRight.isDown()
@@ -72,7 +73,6 @@ public class AutoSweepClient implements ClientModInitializer {
                 return;
             }
 
-            LocalPlayer player = client.player;
             AABB area = player.getBoundingBox().inflate(SCAN_RADIUS, 5.0, SCAN_RADIUS);
 
             List<ItemEntity> items = client.level.getEntitiesOfClass(
