@@ -1,6 +1,7 @@
 package com.example.autosweep;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
@@ -14,8 +15,6 @@ import net.minecraft.world.phys.AABB;
 import java.util.Comparator;
 import java.util.List;
 
-import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
-
 public class AutoSweepClient implements ClientModInitializer {
     private static boolean enabled = false;
     private static boolean autoDriving = false;
@@ -27,24 +26,25 @@ public class AutoSweepClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
-                dispatcher.register(literal("autosweep")
-                        .executes(context -> {
-                            enabled = !enabled;
-                            context.getSource().sendFeedback(Component.literal("AutoSweep " + (enabled ? "开启" : "关闭")));
-                            if (!enabled) stopAutoDrive(Minecraft.getInstance());
-                            return 1;
-                        })
-                        .then(literal("on").executes(context -> {
-                            enabled = true;
-                            context.getSource().sendFeedback(Component.literal("AutoSweep 开启"));
-                            return 1;
-                        }))
-                        .then(literal("off").executes(context -> {
-                            enabled = false;
-                            stopAutoDrive(Minecraft.getInstance());
-                            context.getSource().sendFeedback(Component.literal("AutoSweep 关闭"));
-                            return 1;
-                        }))
+                dispatcher.register(
+                        ClientCommandManager.literal("autosweep")
+                                .executes(context -> {
+                                    enabled = !enabled;
+                                    context.getSource().sendFeedback(Component.literal("AutoSweep " + (enabled ? "开启" : "关闭")));
+                                    if (!enabled) stopAutoDrive(Minecraft.getInstance());
+                                    return 1;
+                                })
+                                .then(ClientCommandManager.literal("on").executes(context -> {
+                                    enabled = true;
+                                    context.getSource().sendFeedback(Component.literal("AutoSweep 开启"));
+                                    return 1;
+                                }))
+                                .then(ClientCommandManager.literal("off").executes(context -> {
+                                    enabled = false;
+                                    stopAutoDrive(Minecraft.getInstance());
+                                    context.getSource().sendFeedback(Component.literal("AutoSweep 关闭"));
+                                    return 1;
+                                }))
                 )
         );
 
