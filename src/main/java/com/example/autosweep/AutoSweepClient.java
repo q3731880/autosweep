@@ -1,8 +1,8 @@
 package com.example.autosweep;
 
 import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
@@ -27,19 +27,19 @@ public class AutoSweepClient implements ClientModInitializer {
     public void onInitializeClient() {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 dispatcher.register(
-                        ClientCommandManager.literal("autosweep")
+                        ClientCommands.literal("autosweep")
                                 .executes(context -> {
                                     enabled = !enabled;
                                     context.getSource().sendFeedback(Component.literal("AutoSweep " + (enabled ? "开启" : "关闭")));
                                     if (!enabled) stopAutoDrive(Minecraft.getInstance());
                                     return 1;
                                 })
-                                .then(ClientCommandManager.literal("on").executes(context -> {
+                                .then(ClientCommands.literal("on").executes(context -> {
                                     enabled = true;
                                     context.getSource().sendFeedback(Component.literal("AutoSweep 开启"));
                                     return 1;
                                 }))
-                                .then(ClientCommandManager.literal("off").executes(context -> {
+                                .then(ClientCommands.literal("off").executes(context -> {
                                     enabled = false;
                                     stopAutoDrive(Minecraft.getInstance());
                                     context.getSource().sendFeedback(Component.literal("AutoSweep 关闭"));
@@ -52,7 +52,7 @@ public class AutoSweepClient implements ClientModInitializer {
             LocalPlayer player = client.player;
             if (player == null || client.level == null) return;
 
-            if (!enabled || client.screen != null || player.isSpectator() || player.isDeadOrDying()) {
+            if (!enabled || client.gui.screen() != null || player.isSpectator() || player.isDeadOrDying()) {
                 stopAutoDrive(client);
                 return;
             }
