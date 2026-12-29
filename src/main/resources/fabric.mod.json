@@ -4,13 +4,13 @@
   "version": "${version}",
   "name": "AutoSweep",
   "description": "Auto walk to nearby nether wart drops to trigger vanilla pickup.",
-  "authors": ["Local"],
+  "authors": ["q3731880"],
   "environment": "client",
   "entrypoints": {
     "client": ["com.example.autosweep.AutoSweepClient"]
   },
   "depends": {
-    "fabricloader": ">=0.20.1",
+    "fabricloader": ">=0.19.5",
     "minecraft": "~26.3",
     "java": ">=25",
     "fabric-api": "*"
