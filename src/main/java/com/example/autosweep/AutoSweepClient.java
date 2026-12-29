@@ -1,11 +1,14 @@
 package com.example.autosweep;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
@@ -13,8 +16,10 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.AABB;
+import org.lwjgl.glfw.GLFW;
 
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -27,18 +32,37 @@ import java.util.Properties;
 public class AutoSweepClient implements ClientModInitializer {
     private static boolean autoDriving = false;
     private static int pauseTicks = 0;
+    private static boolean pausedByFull = false;
+    private static int fullMessageCooldown = 0;
+
+    private static KeyMapping toggleKey;
+    private static KeyMapping settingsKey;
 
     @Override
     public void onInitializeClient() {
         Config.load();
         System.out.println("[AutoSweep] 客户端加载成功");
 
+        toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                "key.autosweep.toggle",
+                InputConstants.Type.KEYSYM,
+                GLFW.GLFW_KEY_G,
+                KeyMapping.Category.GAMEPLAY
+        ));
+
+        settingsKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                "key.autosweep.settings",
+                InputConstants.Type.KEYSYM,
+                GLFW.GLFW_KEY_O,
+                KeyMapping.Category.GAMEPLAY
+        ));
+
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             if (client.player != null) {
                 client.player.sendSystemMessage(
                         Component.literal("§a[AutoSweep] 加载成功！当前自动拾取: "
                                 + (Config.enabled ? "§a开启" : "§c关闭")
-                                + "§r，输入 /autosweep settings 打开设置，/autosweep on 开启")
+                                + "§r，按键默认 G 开关 / O 设置，也可用 /autosweep on|off|settings")
                 );
             }
         });
@@ -48,9 +72,12 @@ public class AutoSweepClient implements ClientModInitializer {
                         ClientCommands.literal("autosweep")
                                 .executes(context -> {
                                     Config.enabled = !Config.enabled;
+                                    if (!Config.enabled) {
+                                        pausedByFull = false;
+                                        stopAutoDrive(Minecraft.getInstance());
+                                    }
                                     Config.save();
                                     context.getSource().sendFeedback(Component.literal("AutoSweep " + (Config.enabled ? "开启" : "关闭")));
-                                    if (!Config.enabled) stopAutoDrive(Minecraft.getInstance());
                                     return 1;
                                 })
                                 .then(ClientCommands.literal("on").executes(context -> {
@@ -61,6 +88,7 @@ public class AutoSweepClient implements ClientModInitializer {
                                 }))
                                 .then(ClientCommands.literal("off").executes(context -> {
                                     Config.enabled = false;
+                                    pausedByFull = false;
                                     Config.save();
                                     stopAutoDrive(Minecraft.getInstance());
                                     context.getSource().sendFeedback(Component.literal("AutoSweep 关闭"));
@@ -78,23 +106,29 @@ public class AutoSweepClient implements ClientModInitializer {
             LocalPlayer player = client.player;
             if (player == null || client.level == null) return;
 
-            if (!Config.enabled || client.gui.screen() != null || player.isSpectator() || player.isDeadOrDying()) {
-                stopAutoDrive(client);
-                return;
+            if (fullMessageCooldown > 0) fullMessageCooldown--;
+
+            if (toggleKey != null) {
+                while (toggleKey.consumeClick()) {
+                    Config.enabled = !Config.enabled;
+                    if (!Config.enabled) {
+                        pausedByFull = false;
+                        stopAutoDrive(client);
+                    }
+                    Config.save();
+                    player.sendSystemMessage(Component.literal(
+                            "§a[AutoSweep] 按键切换 -> " + (Config.enabled ? "§a开启" : "§c关闭")
+                    ));
+                }
             }
 
-            if (pauseTicks > 0) {
-                pauseTicks--;
-                stopAutoDrive(client);
-                return;
+            if (settingsKey != null) {
+                while (settingsKey.consumeClick()) {
+                    client.gui.setScreen(new ConfigScreen());
+                }
             }
 
-            if (player.isShiftKeyDown()
-                    || client.options.keyDown.isDown()
-                    || client.options.keyLeft.isDown()
-                    || client.options.keyRight.isDown()
-                    || (!autoDriving && client.options.keyJump.isDown())) {
-                pauseTicks = 20;
+            if (client.gui.screen() != null || player.isSpectator() || player.isDeadOrDying()) {
                 stopAutoDrive(client);
                 return;
             }
@@ -109,6 +143,40 @@ public class AutoSweepClient implements ClientModInitializer {
                             && (!Config.onlyNetherWart || item.getItem().is(Items.NETHER_WART))
             );
 
+            if (Config.highlightDrops) {
+                for (ItemEntity item : items) {
+                    double d = Math.sqrt(item.distanceToSqr(player));
+                    item.setGlowingTag(true);
+                    item.setCustomName(Component.literal("§e地狱疣 §7" + String.format("%.1f", d) + "m"));
+                    item.setCustomNameVisible(true);
+                }
+            }
+
+            if (Config.showHud && !items.isEmpty() && player.tickCount % 40 == 0) {
+                ItemEntity nearest = items.stream()
+                        .min(Comparator.comparingDouble(item -> item.distanceToSqr(player)))
+                        .orElse(null);
+                if (nearest != null) {
+                    double d = Math.sqrt(nearest.distanceToSqr(player));
+                    player.sendSystemMessage(Component.literal(
+                            "§a[AutoSweep] 附近掉落物: §e" + items.size()
+                                    + " §a个，最近 §e" + String.format("%.1f", d) + " §a格"
+                    ));
+                }
+            }
+
+            if (!Config.enabled) {
+                pausedByFull = false;
+                stopAutoDrive(client);
+                return;
+            }
+
+            if (pauseTicks > 0) {
+                pauseTicks--;
+                stopAutoDrive(client);
+                return;
+            }
+
             if (items.isEmpty()) {
                 stopAutoDrive(client);
                 return;
@@ -119,6 +187,35 @@ public class AutoSweepClient implements ClientModInitializer {
                     .orElse(null);
 
             if (target == null) {
+                stopAutoDrive(client);
+                return;
+            }
+
+            if (Config.pauseWhenFull && !hasSpaceForTarget(player)) {
+                stopAutoDrive(client);
+                if (!pausedByFull) {
+                    pausedByFull = true;
+                    if (fullMessageCooldown <= 0) {
+                        player.sendSystemMessage(Component.literal(
+                                "§c[AutoSweep] 背包已满，已暂停自动拾取。请先把地狱疣放进箱子，腾出空位后会自动继续。"
+                        ));
+                        fullMessageCooldown = 100;
+                    }
+                }
+                return;
+            }
+
+            if (pausedByFull && hasSpaceForTarget(player)) {
+                pausedByFull = false;
+                player.sendSystemMessage(Component.literal("§a[AutoSweep] 背包已有空位，继续自动拾取。"));
+            }
+
+            if (player.isShiftKeyDown()
+                    || client.options.keyDown.isDown()
+                    || client.options.keyLeft.isDown()
+                    || client.options.keyRight.isDown()
+                    || (!autoDriving && client.options.keyJump.isDown())) {
+                pauseTicks = 20;
                 stopAutoDrive(client);
                 return;
             }
@@ -152,6 +249,25 @@ public class AutoSweepClient implements ClientModInitializer {
         });
     }
 
+    private static boolean hasSpaceForTarget(LocalPlayer player) {
+        var inventory = player.getInventory();
+        int size = Math.min(inventory.getContainerSize(), 36);
+        for (int i = 0; i < size; i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (stack.isEmpty()) return true;
+            if (Config.onlyNetherWart) {
+                if (stack.is(Items.NETHER_WART) && stack.getCount() < stack.getMaxStackSize()) {
+                    return true;
+                }
+            } else {
+                if (stack.getCount() < stack.getMaxStackSize()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static void releaseForward(Minecraft client) {
         if (autoDriving) {
             client.options.keyUp.setDown(false);
@@ -170,6 +286,9 @@ public class AutoSweepClient implements ClientModInitializer {
         public static double scanRadius = 12.0;
         public static double stopDistance = 1.25;
         public static boolean onlyNetherWart = true;
+        public static boolean pauseWhenFull = true;
+        public static boolean highlightDrops = true;
+        public static boolean showHud = true;
 
         private static Path path() {
             return FabricLoader.getInstance().getConfigDir().resolve("autosweep.properties");
@@ -185,6 +304,9 @@ public class AutoSweepClient implements ClientModInitializer {
                 scanRadius = Double.parseDouble(prop.getProperty("scanRadius", "12.0"));
                 stopDistance = Double.parseDouble(prop.getProperty("stopDistance", "1.25"));
                 onlyNetherWart = Boolean.parseBoolean(prop.getProperty("onlyNetherWart", "true"));
+                pauseWhenFull = Boolean.parseBoolean(prop.getProperty("pauseWhenFull", "true"));
+                highlightDrops = Boolean.parseBoolean(prop.getProperty("highlightDrops", "true"));
+                showHud = Boolean.parseBoolean(prop.getProperty("showHud", "true"));
             } catch (Exception ignored) {
             }
         }
@@ -196,6 +318,9 @@ public class AutoSweepClient implements ClientModInitializer {
             prop.setProperty("scanRadius", String.valueOf(scanRadius));
             prop.setProperty("stopDistance", String.valueOf(stopDistance));
             prop.setProperty("onlyNetherWart", String.valueOf(onlyNetherWart));
+            prop.setProperty("pauseWhenFull", String.valueOf(pauseWhenFull));
+            prop.setProperty("highlightDrops", String.valueOf(highlightDrops));
+            prop.setProperty("showHud", String.valueOf(showHud));
             try {
                 Files.createDirectories(p.getParent());
                 try (OutputStream out = Files.newOutputStream(p)) {
@@ -220,6 +345,7 @@ public class AutoSweepClient implements ClientModInitializer {
                     Component.literal("自动拾取: " + (Config.enabled ? "§a开启" : "§c关闭")),
                     b -> {
                         Config.enabled = !Config.enabled;
+                        if (!Config.enabled) pausedByFull = false;
                         Config.save();
                         b.setMessage(Component.literal("自动拾取: " + (Config.enabled ? "§a开启" : "§c关闭")));
                     }
@@ -236,7 +362,7 @@ public class AutoSweepClient implements ClientModInitializer {
                         Config.save();
                         b.setMessage(Component.literal("扫描半径: " + (int) Config.scanRadius + " 格"));
                     }
-            ).bounds(cx - 110, y + 26, 220, 20).build());
+            ).bounds(cx - 110, y + 24, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("只吸地狱疣: " + (Config.onlyNetherWart ? "§a是" : "§c否")),
@@ -245,12 +371,39 @@ public class AutoSweepClient implements ClientModInitializer {
                         Config.save();
                         b.setMessage(Component.literal("只吸地狱疣: " + (Config.onlyNetherWart ? "§a是" : "§c否")));
                     }
-            ).bounds(cx - 110, y + 52, 220, 20).build());
+            ).bounds(cx - 110, y + 48, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("满包自动暂停: " + (Config.pauseWhenFull ? "§a开" : "§c关")),
+                    b -> {
+                        Config.pauseWhenFull = !Config.pauseWhenFull;
+                        Config.save();
+                        b.setMessage(Component.literal("满包自动暂停: " + (Config.pauseWhenFull ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y + 72, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("高亮看不见的掉落物: " + (Config.highlightDrops ? "§a开" : "§c关")),
+                    b -> {
+                        Config.highlightDrops = !Config.highlightDrops;
+                        Config.save();
+                        b.setMessage(Component.literal("高亮看不见的掉落物: " + (Config.highlightDrops ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y + 96, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("聊天栏附近掉落提示: " + (Config.showHud ? "§a开" : "§c关")),
+                    b -> {
+                        Config.showHud = !Config.showHud;
+                        Config.save();
+                        b.setMessage(Component.literal("聊天栏附近掉落提示: " + (Config.showHud ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y + 120, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("完成"),
                     b -> this.onClose()
-            ).bounds(cx - 110, y + 90, 220, 20).build());
+            ).bounds(cx - 110, y + 154, 220, 20).build());
         }
     }
 }
