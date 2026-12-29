@@ -5,7 +5,7 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.KeyMapping;
@@ -19,7 +19,6 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.AABB;
-import org.lwjgl.glfw.GLFW;
 
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -41,19 +40,21 @@ public class AutoSweepClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         Config.load();
-        System.out.println("[AutoSweep] 客户端加载成功");
 
-        toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+        InputConstants.Key keyG = InputConstants.getKey("key.keyboard.g");
+        InputConstants.Key keyO = InputConstants.getKey("key.keyboard.o");
+
+        toggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.autosweep.toggle",
-                InputConstants.Type.KEYSYM,
-                GLFW.GLFW_KEY_G,
+                keyG.getType(),
+                keyG.getValue(),
                 KeyMapping.Category.GAMEPLAY
         ));
 
-        settingsKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+        settingsKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.autosweep.settings",
-                InputConstants.Type.KEYSYM,
-                GLFW.GLFW_KEY_O,
+                keyO.getType(),
+                keyO.getValue(),
                 KeyMapping.Category.GAMEPLAY
         ));
 
@@ -62,7 +63,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 client.player.sendSystemMessage(
                         Component.literal("§a[AutoSweep] 加载成功！当前自动拾取: "
                                 + (Config.enabled ? "§a开启" : "§c关闭")
-                                + "§r，按键默认 G 开关 / O 设置，也可用 /autosweep on|off|settings")
+                                + "§r，默认 G 开关 / O 设置，也可用 /autosweep on|off|settings")
                 );
             }
         });
