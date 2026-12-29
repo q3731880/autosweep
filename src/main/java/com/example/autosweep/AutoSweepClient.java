@@ -35,11 +35,10 @@ public class AutoSweepClient implements ClientModInitializer {
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             if (client.player != null) {
-                client.player.displayClientMessage(
+                client.player.sendSystemMessage(
                         Component.literal("§a[AutoSweep] 加载成功！当前自动拾取: "
                                 + (Config.enabled ? "§a开启" : "§c关闭")
-                                + "§r，输入 /autosweep settings 打开设置，/autosweep on 开启"),
-                        false
+                                + "§r，输入 /autosweep settings 打开设置，/autosweep on 开启")
                 );
             }
         });
@@ -69,7 +68,7 @@ public class AutoSweepClient implements ClientModInitializer {
                                 }))
                                 .then(ClientCommands.literal("settings").executes(context -> {
                                     Minecraft client = Minecraft.getInstance();
-                                    client.setScreen(new ConfigScreen());
+                                    client.gui.setScreen(new ConfigScreen());
                                     return 1;
                                 }))
                 )
