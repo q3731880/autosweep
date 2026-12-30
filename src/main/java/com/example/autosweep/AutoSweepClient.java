@@ -76,7 +76,7 @@ public class AutoSweepClient implements ClientModInitializer {
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             if (client.player != null) {
                 client.player.sendSystemMessage(
-                        Component.literal("§a[AutoSweep] 1.4 死角绕障版已加载！G 开关 / O 设置，配合老农民 F10")
+                        Component.literal("§a[AutoSweep] 1.4.1 修复前进冲突版已加载！G 开关 / O 设置")
                 );
             }
         });
@@ -172,11 +172,15 @@ public class AutoSweepClient implements ClientModInitializer {
                 return;
             }
 
-            if (player.isShiftKeyDown()
+            // 玩家手动操作时暂停，让路，绝对不清空玩家按住的键
+            boolean manualInput = player.isShiftKeyDown()
                     || client.options.keyDown.isDown()
                     || client.options.keyLeft.isDown()
                     || client.options.keyRight.isDown()
-                    || (!autoDriving && client.options.keyJump.isDown())) {
+                    || (!autoDriving && client.options.keyUp.isDown())
+                    || (!autoDriving && client.options.keyJump.isDown());
+
+            if (manualInput) {
                 pauseTicks = 20;
                 stopAutoDrive(client);
                 return;
@@ -252,7 +256,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 blockedTicks = 0;
                 avoidTicks = 0;
                 rescanCooldown = 0;
-                releaseForward(client);
+                stopAutoDrive(client);
                 return;
             }
 
@@ -388,8 +392,9 @@ public class AutoSweepClient implements ClientModInitializer {
         return false;
     }
 
+    // 只释放模组自己按下的键，不碰玩家手动前进
     private static void releaseForward(Minecraft client) {
-        if (autoDriving || client.options.keyUp.isDown() || client.options.keyJump.isDown()) {
+        if (autoDriving) {
             client.options.keyUp.setDown(false);
             client.options.keySprint.setDown(false);
             client.options.keyJump.setDown(false);
@@ -471,6 +476,7 @@ public class AutoSweepClient implements ClientModInitializer {
                         if (!Config.enabled) {
                             pausedByFull = false;
                             currentTarget = null;
+                            resetMovementState(Minecraft.getInstance());
                         }
                         Config.save();
                         b.setMessage(Component.literal("扫田拾取: " + (Config.enabled ? "§a开启" : "§c关闭")));
