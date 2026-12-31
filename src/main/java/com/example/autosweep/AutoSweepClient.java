@@ -26,44 +26,58 @@ import net.minecraft.world.phys.Vec3;
 
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class AutoSweepClient implements ClientModInitializer {
     private static boolean autoDriving = false;
     private static int pauseTicks = 0;
     private static boolean pausedByFull = false;
-    private static int fullMessageCooldown = 0;
-    private static int otherLayerHintCooldown = 0;
-
-    private static BlockPos currentTarget = null;
-    private static int rescanCooldown = 0;
-    private static int blockedTicks = 0;
-    private static int avoidTicks = 0;
-    private static int avoidSign = 1;
-
-    private static Integer sweepRowZ = null;
-    private static int sweepDir = 1;
-    private static boolean rowReversed = false;
-    private static int lastLayerY = Integer.MIN_VALUE;
-    private static final Set<Integer> completedRows = new HashSet<>();
-
-    private static final Map<BlockPos, Long> visitedBlocks = new HashMap<>();
-    private static final Map<BlockPos, Long> skippedBlocks = new HashMap<>();
+    private static int messageCooldown = 0;
 
     private static KeyMapping toggleKey;
     private static KeyMapping settingsKey;
 
+    private static SweepPlan plan = null;
+    private static BlockPos currentTarget = null;
+    private static int blockedTicks = 0;
+    private static int avoidTicks = 0;
+    private static int avoidSign = 1;
+    private static int lastFeetY = Integer.MIN_VALUE;
+
+    private static class Row {
+        final int rowCoord; // Z if axis==0, X if axis==1
+        final List<BlockPos> sites = new ArrayList<>();
+        Row(int rowCoord) { this.rowCoord = rowCoord; }
+    }
+
+    private static class SweepPlan {
+        int layerY;
+        int axis; // 0: walk along X (rows are Z), 1: walk along Z (rows are X)
+        int minX, maxX, minZ, maxZ;
+        final List<Row> rows = new ArrayList<>();
+        int rowIndex = 0;
+        int dir = 1;
+        boolean finished = false;
+        final Set<BlockPos> visited = new HashSet<>();
+    }
+
     @Override
     public void onInitializeClient() {
         Config.load();
+        tryReadLaonongminSelection();
 
         InputConstants.Key keyG = InputConstants.getKey("key.keyboard.g");
         InputConstants.Key keyO = InputConstants.getKey("key.keyboard.o");
@@ -84,9 +98,10 @@ public class AutoSweepClient implements ClientModInitializer {
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             if (client.player != null) {
-                client.player.sendSystemMessage(
-                        Component.literal("§a[AutoSweep] 1.5 排扫稳走版已加载！G 开关 / O 设置，自动按排蛇形扫田")
-                );
+                tryReadLaonongminSelection();
+                client.player.sendSystemMessage(Component.literal(
+                        "§a[AutoSweep] 1.7 割草机蛇形扫田已加载！G 开关 / O 设置，扫完一排自动换下一排掉头"
+                ));
             }
         });
 
@@ -95,31 +110,62 @@ public class AutoSweepClient implements ClientModInitializer {
                         ClientCommands.literal("autosweep")
                                 .executes(context -> {
                                     toggleEnabled(Minecraft.getInstance());
-                                    context.getSource().sendFeedback(Component.literal("AutoSweep 扫田 " + (Config.enabled ? "开启" : "关闭")));
+                                    context.getSource().sendFeedback(Component.literal("AutoSweep " + (Config.enabled ? "开启" : "关闭")));
                                     return 1;
                                 })
                                 .then(ClientCommands.literal("on").executes(context -> {
                                     Config.enabled = true;
                                     Config.save();
-                                    context.getSource().sendFeedback(Component.literal("AutoSweep 扫田开启"));
+                                    plan = null;
+                                    context.getSource().sendFeedback(Component.literal("AutoSweep 开启"));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("off").executes(context -> {
                                     Config.enabled = false;
                                     pausedByFull = false;
-                                    currentTarget = null;
-                                    resetSweepState();
-                                    resetMovementState(Minecraft.getInstance());
+                                    resetSweep(Minecraft.getInstance());
                                     Config.save();
-                                    context.getSource().sendFeedback(Component.literal("AutoSweep 扫田关闭"));
+                                    context.getSource().sendFeedback(Component.literal("AutoSweep 关闭"));
+                                    return 1;
+                                }))
+                                .then(ClientCommands.literal("pos1").executes(context -> {
+                                    Minecraft client = Minecraft.getInstance();
+                                    if (client.player == null) return 0;
+                                    BlockPos p = client.player.blockPosition().below();
+                                    Config.x1 = p.getX();
+                                    Config.y1 = p.getY();
+                                    Config.z1 = p.getZ();
+                                    Config.manualSelection = true;
+                                    Config.save();
+                                    plan = null;
+                                    context.getSource().sendFeedback(Component.literal("§a角点1: " + p.getX() + ", " + p.getY() + ", " + p.getZ()));
+                                    return 1;
+                                }))
+                                .then(ClientCommands.literal("pos2").executes(context -> {
+                                    Minecraft client = Minecraft.getInstance();
+                                    if (client.player == null) return 0;
+                                    BlockPos p = client.player.blockPosition().below();
+                                    Config.x2 = p.getX();
+                                    Config.y2 = p.getY();
+                                    Config.z2 = p.getZ();
+                                    Config.manualSelection = true;
+                                    Config.save();
+                                    plan = null;
+                                    context.getSource().sendFeedback(Component.literal("§a角点2: " + p.getX() + ", " + p.getY() + ", " + p.getZ()));
+                                    return 1;
+                                }))
+                                .then(ClientCommands.literal("readlaonongmin").executes(context -> {
+                                    boolean ok = tryReadLaonongminSelection();
+                                    plan = null;
+                                    context.getSource().sendFeedback(Component.literal(ok
+                                            ? "§a已读取老农民选区: " + Config.x1 + "," + Config.z1 + " -> " + Config.x2 + "," + Config.z2
+                                            : "§c未找到老农民选区，请用 /autosweep pos1 和 pos2"));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("reset").executes(context -> {
-                                    visitedBlocks.clear();
-                                    skippedBlocks.clear();
+                                    plan = null;
                                     currentTarget = null;
-                                    resetSweepState();
-                                    context.getSource().sendFeedback(Component.literal("AutoSweep 已清除已扫记录，将重扫当前层"));
+                                    context.getSource().sendFeedback(Component.literal("AutoSweep 已重置当前层扫田进度"));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("settings").executes(context -> {
@@ -134,15 +180,13 @@ public class AutoSweepClient implements ClientModInitializer {
             LocalPlayer player = client.player;
             if (player == null || client.level == null) return;
 
-            if (fullMessageCooldown > 0) fullMessageCooldown--;
-            if (otherLayerHintCooldown > 0) otherLayerHintCooldown--;
-            if (rescanCooldown > 0) rescanCooldown--;
+            if (messageCooldown > 0) messageCooldown--;
 
             if (toggleKey != null) {
                 while (toggleKey.consumeClick()) {
                     toggleEnabled(client);
                     player.sendSystemMessage(Component.literal(
-                            "§a[AutoSweep] 扫田切换 -> " + (Config.enabled ? "§a开启" : "§c关闭")
+                            "§a[AutoSweep] 扫田 -> " + (Config.enabled ? "§a开启" : "§c关闭")
                     ));
                 }
             }
@@ -154,12 +198,12 @@ public class AutoSweepClient implements ClientModInitializer {
             }
 
             if (client.gui.screen() != null || player.isSpectator() || player.isDeadOrDying()) {
-                stopAutoDrive(client);
+                stopMoving(client);
                 return;
             }
 
             if (Config.highlightDrops) {
-                AABB area = player.getBoundingBox().inflate(Config.scanRadius, 6.0, Config.scanRadius);
+                AABB area = player.getBoundingBox().inflate(14, 6, 14);
                 List<ItemEntity> items = client.level.getEntitiesOfClass(
                         ItemEntity.class,
                         area,
@@ -174,13 +218,13 @@ public class AutoSweepClient implements ClientModInitializer {
 
             if (!Config.enabled) {
                 pausedByFull = false;
-                stopAutoDrive(client);
+                stopMoving(client);
                 return;
             }
 
             if (pauseTicks > 0) {
                 pauseTicks--;
-                stopAutoDrive(client);
+                stopMoving(client);
                 return;
             }
 
@@ -188,107 +232,121 @@ public class AutoSweepClient implements ClientModInitializer {
                     || client.options.keyDown.isDown()
                     || client.options.keyLeft.isDown()
                     || client.options.keyRight.isDown()
-                    || (!autoDriving && client.options.keyJump.isDown());
+                    || (!autoDriving && client.options.keyJump.isDown())
+                    || (!autoDriving && client.options.keyUp.isDown());
 
             if (manualInput) {
-                pauseTicks = 20;
-                stopAutoDrive(client);
+                pauseTicks = 15;
+                stopMoving(client);
                 return;
             }
 
-            if (Config.pauseWhenFull && !hasSpaceForTarget(player)) {
-                stopAutoDrive(client);
+            if (Config.pauseWhenFull && !hasSpace(player)) {
+                stopMoving(client);
                 if (!pausedByFull) {
                     pausedByFull = true;
-                    if (fullMessageCooldown <= 0) {
-                        player.sendSystemMessage(Component.literal(
-                                "§c[AutoSweep] 背包已满，暂停扫田。放入箱子腾空后会自动继续。"
-                        ));
-                        fullMessageCooldown = 100;
+                    if (messageCooldown <= 0) {
+                        player.sendSystemMessage(Component.literal("§c[AutoSweep] 背包已满，暂停。腾出空位后继续。"));
+                        messageCooldown = 80;
                     }
                 }
                 return;
             }
-
-            if (pausedByFull && hasSpaceForTarget(player)) {
+            if (pausedByFull && hasSpace(player)) {
                 pausedByFull = false;
-                player.sendSystemMessage(Component.literal("§a[AutoSweep] 背包有空位，继续扫田。"));
+                player.sendSystemMessage(Component.literal("§a[AutoSweep] 背包有空位，继续。"));
             }
 
-            int currentLayer = player.blockPosition().getY() - 1;
-            long now = System.currentTimeMillis();
+            BlockPos below = player.blockPosition().below();
+            BlockState belowState = client.level.getBlockState(below);
+            if (!belowState.is(Blocks.SOUL_SAND) && !belowState.is(Blocks.NETHER_WART)) {
+                stopMoving(client);
+                return;
+            }
+            int layerY = below.getY();
 
-            if (currentTarget != null) {
-                double targetFeetY = currentTarget.getY() + 1.0;
-                double dx = currentTarget.getX() + 0.5 - player.getX();
-                double dz = currentTarget.getZ() + 0.5 - player.getZ();
-                double horizSq = dx * dx + dz * dz;
+            if (lastFeetY != layerY) {
+                lastFeetY = layerY;
+                plan = null;
+                currentTarget = null;
+            }
 
-                if (horizSq <= 1.15 * 1.15 && Math.abs(targetFeetY - player.getY()) <= 1.6) {
-                    markVisited(currentTarget, now);
-                    currentTarget = null;
-                    blockedTicks = 0;
-                    avoidTicks = 0;
+            if (plan == null || plan.finished && plan.layerY != layerY) {
+                plan = buildPlan(client, player, layerY);
+                currentTarget = null;
+                blockedTicks = 0;
+                avoidTicks = 0;
+                if (plan == null || plan.rows.isEmpty()) {
+                    stopMoving(client);
+                    if (messageCooldown <= 0) {
+                        player.sendSystemMessage(Component.literal("§c[AutoSweep] 当前层没找到灵魂沙/地狱疣，检查选区或先站到田上。"));
+                        messageCooldown = 100;
+                    }
+                    return;
                 }
             }
 
-            if (currentTarget == null && rescanCooldown <= 0) {
-                currentTarget = findNextTarget(client, player, now, currentLayer);
-                rescanCooldown = 6;
-                blockedTicks = 0;
-                avoidTicks = 0;
+            if (plan.finished) {
+                stopMoving(client);
+                if (messageCooldown <= 0) {
+                    player.sendSystemMessage(Component.literal("§a[AutoSweep] 本层扫完。要换层直接手动走上去/跳上去，会自动按新层继续。"));
+                    messageCooldown = 100;
+                }
+                return;
             }
 
             if (currentTarget == null) {
-                stopAutoDrive(client);
-                if (otherLayerHintCooldown <= 0) {
-                    int other = countOtherLayerSites(client, player, currentLayer);
-                    if (other > 0) {
-                        player.sendSystemMessage(Component.literal(
-                                "§e[AutoSweep] 当前层已扫完；其他层还有 §c" + other + " §e个站点，请手动换层后继续"
-                        ));
-                        otherLayerHintCooldown = 200;
-                    }
-                }
-                return;
-            }
-
-            boolean colliding = player.horizontalCollision && player.onGround();
-            if (colliding) {
-                blockedTicks++;
-                if (avoidTicks <= 0 && blockedTicks >= 4) {
-                    avoidTicks = 16;
-                    avoidSign = -avoidSign;
-                }
-                if (blockedTicks >= 28) {
-                    completedRows.add(currentTarget.getZ());
-                    sweepRowZ = null;
-                    currentTarget = null;
-                    blockedTicks = 0;
-                    avoidTicks = 0;
-                    rescanCooldown = 0;
-                    stopAutoDrive(client);
+                currentTarget = pickNextTarget(client, player);
+                if (currentTarget == null) {
+                    plan.finished = true;
+                    stopMoving(client);
                     return;
                 }
-            } else {
-                blockedTicks = Math.max(0, blockedTicks - 1);
             }
 
             Vec3 center = Vec3.atCenterOf(currentTarget);
             double dx = center.x - player.getX();
             double dz = center.z - player.getZ();
             double horizSq = dx * dx + dz * dz;
+            double targetFeetY = currentTarget.getY() + 1.0;
+
+            if (horizSq <= 0.95 * 0.95 && Math.abs(targetFeetY - player.getY()) <= 1.5) {
+                plan.visited.add(currentTarget);
+                currentTarget = null;
+                blockedTicks = 0;
+                avoidTicks = 0;
+                return;
+            }
+
+            boolean colliding = player.horizontalCollision && player.onGround();
+            if (colliding) {
+                blockedTicks++;
+                if (avoidTicks <= 0 && blockedTicks >= 6) {
+                    avoidTicks = 18;
+                    avoidSign = -avoidSign;
+                    blockedTicks = 0;
+                }
+                if (blockedTicks >= 45) {
+                    plan.visited.add(currentTarget);
+                    currentTarget = null;
+                    blockedTicks = 0;
+                    avoidTicks = 0;
+                    stopMoving(client);
+                    return;
+                }
+            } else {
+                blockedTicks = Math.max(0, blockedTicks - 1);
+            }
 
             float baseYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
             float yawOffset = 0.0F;
             if (avoidTicks > 0) {
                 avoidTicks--;
-                yawOffset = 45.0F * avoidSign;
+                yawOffset = 55.0F * avoidSign;
             }
-
             float targetYaw = baseYaw + yawOffset;
             float deltaYaw = Mth.wrapDegrees(targetYaw - player.getYRot());
-            player.setYRot(player.getYRot() + Mth.clamp(deltaYaw, -10.0F, 10.0F));
+            player.setYRot(player.getYRot() + Mth.clamp(deltaYaw, -12.0F, 12.0F));
 
             float targetPitch = horizSq > 4.0 ? 22.0F : 30.0F;
             player.setXRot(player.getXRot() + Mth.clamp(targetPitch - player.getXRot(), -8.0F, 8.0F));
@@ -304,248 +362,267 @@ public class AutoSweepClient implements ClientModInitializer {
         Config.enabled = !Config.enabled;
         if (!Config.enabled) {
             pausedByFull = false;
+            resetSweep(client);
+        } else {
+            tryReadLaonongminSelection();
+            plan = null;
             currentTarget = null;
-            resetSweepState();
-            resetMovementState(client);
         }
         Config.save();
     }
 
-    private static void resetSweepState() {
-        sweepRowZ = null;
-        sweepDir = 1;
-        rowReversed = false;
-        lastLayerY = Integer.MIN_VALUE;
-        completedRows.clear();
-    }
-
-    private static void resetMovementState(Minecraft client) {
+    private static void resetSweep(Minecraft client) {
+        plan = null;
+        currentTarget = null;
         blockedTicks = 0;
         avoidTicks = 0;
-        stopAutoDrive(client);
+        stopMoving(client);
     }
 
-    private static void markVisited(BlockPos site, long now) {
-        visitedBlocks.put(site, now);
-        visitedBlocks.put(site.above(), now);
-
-        if (Config.coverageRadius >= 1) {
-            for (BlockPos p : BlockPos.betweenClosed(
-                    site.getX() - 1, site.getY(), site.getZ() - 1,
-                    site.getX() + 1, site.getY(), site.getZ() + 1)) {
-                visitedBlocks.put(p.immutable(), now);
+    private static void stopMoving(Minecraft client) {
+        if (autoDriving || client.options.keyUp.isDown() || client.options.keyJump.isDown()) {
+            if (autoDriving) {
+                client.options.keyUp.setDown(false);
+                client.options.keySprint.setDown(false);
+                client.options.keyJump.setDown(false);
             }
-        }
-        if (Config.coverageRadius >= 2) {
-            for (BlockPos p : BlockPos.betweenClosed(
-                    site.getX() - 2, site.getY(), site.getZ() - 2,
-                    site.getX() + 2, site.getY(), site.getZ() + 2)) {
-                visitedBlocks.put(p.immutable(), now);
-            }
-        }
-
-        if (visitedBlocks.size() > 8000) {
-            visitedBlocks.entrySet().removeIf(e -> now - e.getValue() > Config.revisitCooldownMs * 2);
-        }
-    }
-
-    private static BlockPos findNextTarget(Minecraft client, LocalPlayer player, long now, int currentLayer) {
-        int r = (int) Config.scanRadius;
-        BlockPos origin = player.blockPosition();
-
-        if (lastLayerY != currentLayer) {
-            lastLayerY = currentLayer;
-            sweepRowZ = null;
-            sweepDir = 1;
-            rowReversed = false;
-            completedRows.clear();
-            currentTarget = null;
-        }
-
-        List<BlockPos> sites = new ArrayList<>();
-        Set<BlockPos> seen = new HashSet<>();
-
-        for (BlockPos pos : BlockPos.betweenClosed(
-                origin.getX() - r, currentLayer, origin.getZ() - r,
-                origin.getX() + r, currentLayer, origin.getZ() + r)) {
-            BlockState state = client.level.getBlockState(pos);
-            boolean isWart = state.is(Blocks.NETHER_WART);
-            boolean isSoul = state.is(Blocks.SOUL_SAND);
-            if (!isWart && !isSoul) continue;
-
-            BlockPos site = isWart ? pos.below() : pos;
-            if (site.getY() != currentLayer) continue;
-
-            BlockPos immutable = site.immutable();
-            if (!seen.add(immutable)) continue;
-
-            Long visited = visitedBlocks.get(immutable);
-            if (visited != null && now - visited < Config.revisitCooldownMs) continue;
-
-            Long skipped = skippedBlocks.get(immutable);
-            if (skipped != null && now - skipped < 5000L) continue;
-
-            double dx = immutable.getX() + 0.5 - player.getX();
-            double dz = immutable.getZ() + 0.5 - player.getZ();
-            if (dx * dx + dz * dz > (double) r * r) continue;
-
-            sites.add(immutable);
-        }
-
-        if (sites.isEmpty()) {
-            return null;
-        }
-
-        if (sweepRowZ == null) {
-            int bestZ = sites.get(0).getZ();
-            double best = Double.MAX_VALUE;
-            for (BlockPos s : sites) {
-                double dx = s.getX() + 0.5 - player.getX();
-                double dz = s.getZ() + 0.5 - player.getZ();
-                double d = dx * dx + dz * dz;
-                if (d < best) {
-                    best = d;
-                    bestZ = s.getZ();
-                }
-            }
-            sweepRowZ = bestZ;
-            sweepDir = 1;
-            rowReversed = false;
-        }
-
-        for (int guard = 0; guard < 16; guard++) {
-            int rowZ = sweepRowZ;
-            List<BlockPos> rowSites = new ArrayList<>();
-            for (BlockPos s : sites) {
-                if (s.getZ() == rowZ) rowSites.add(s);
-            }
-
-            if (rowSites.isEmpty() || completedRows.contains(rowZ)) {
-                completedRows.add(rowZ);
-                Integer next = pickNextRow(sites, rowZ);
-                if (next == null) return null;
-                sweepRowZ = next;
-                sweepDir = -sweepDir;
-                rowReversed = false;
-                continue;
-            }
-
-            BlockPos candidate = null;
-            if (sweepDir > 0) {
-                double bestX = Double.MAX_VALUE;
-                for (BlockPos s : rowSites) {
-                    double sx = s.getX() + 0.5;
-                    if (sx >= player.getX() - 0.6 && sx < bestX) {
-                        bestX = sx;
-                        candidate = s;
-                    }
-                }
-            } else {
-                double bestX = -Double.MAX_VALUE;
-                for (BlockPos s : rowSites) {
-                    double sx = s.getX() + 0.5;
-                    if (sx <= player.getX() + 0.6 && sx > bestX) {
-                        bestX = sx;
-                        candidate = s;
-                    }
-                }
-            }
-
-            if (candidate != null) {
-                return candidate;
-            }
-
-            if (!rowReversed) {
-                sweepDir = -sweepDir;
-                rowReversed = true;
-                continue;
-            }
-
-            completedRows.add(rowZ);
-            Integer next = pickNextRow(sites, rowZ);
-            if (next == null) return null;
-            sweepRowZ = next;
-            sweepDir = -sweepDir;
-            rowReversed = false;
-        }
-        return null;
-    }
-
-    private static Integer pickNextRow(List<BlockPos> sites, int fromZ) {
-        int bestZ = Integer.MIN_VALUE;
-        int bestDist = Integer.MAX_VALUE;
-        for (BlockPos s : sites) {
-            int z = s.getZ();
-            if (completedRows.contains(z)) continue;
-            int d = Math.abs(z - fromZ);
-            if (d < bestDist) {
-                bestDist = d;
-                bestZ = z;
-            }
-        }
-        return bestDist == Integer.MAX_VALUE ? null : bestZ;
-    }
-
-    private static int countOtherLayerSites(Minecraft client, LocalPlayer player, int currentLayer) {
-        int r = (int) Config.scanRadius;
-        BlockPos origin = player.blockPosition();
-        Set<BlockPos> sites = new HashSet<>();
-
-        for (BlockPos pos : BlockPos.betweenClosed(
-                origin.getX() - r, currentLayer - 6, origin.getZ() - r,
-                origin.getX() + r, currentLayer + 8, origin.getZ() + r)) {
-            BlockState state = client.level.getBlockState(pos);
-            if (state.is(Blocks.NETHER_WART)) {
-                sites.add(pos.below().immutable());
-            } else if (state.is(Blocks.SOUL_SAND)) {
-                sites.add(pos.immutable());
-            }
-        }
-
-        int count = 0;
-        for (BlockPos s : sites) {
-            if (s.getY() == currentLayer) continue;
-            Long visited = visitedBlocks.get(s);
-            if (visited != null) continue;
-            count++;
-        }
-        return count;
-    }
-
-    private static boolean hasSpaceForTarget(LocalPlayer player) {
-        var inventory = player.getInventory();
-        int size = Math.min(inventory.getContainerSize(), 36);
-        for (int i = 0; i < size; i++) {
-            ItemStack stack = inventory.getItem(i);
-            if (stack.isEmpty()) return true;
-            if (stack.is(Items.NETHER_WART) && stack.getCount() < stack.getMaxStackSize()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static void releaseForward(Minecraft client) {
-        if (autoDriving) {
-            client.options.keyUp.setDown(false);
-            client.options.keySprint.setDown(false);
-            client.options.keyJump.setDown(false);
             autoDriving = false;
         }
     }
 
-    private static void stopAutoDrive(Minecraft client) {
-        releaseForward(client);
+    private static SweepPlan buildPlan(Minecraft client, LocalPlayer player, int layerY) {
+        int minX, maxX, minZ, maxZ;
+
+        if (Config.manualSelection && Config.x1 != 0 && Config.x2 != 0 || Config.hasSelection()) {
+            minX = Math.min(Config.x1, Config.x2);
+            maxX = Math.max(Config.x1, Config.x2);
+            minZ = Math.min(Config.z1, Config.z2);
+            maxZ = Math.max(Config.z1, Config.z2);
+        } else {
+            int[] bounds = autoDetectBounds(client, player.blockPosition().below());
+            if (bounds == null) return null;
+            minX = bounds[0]; maxX = bounds[1]; minZ = bounds[2]; maxZ = bounds[3];
+        }
+
+        boolean alongX;
+        float yaw = Mth.wrapDegrees(player.getYRot());
+        float absYaw = Math.abs(yaw);
+        if (absYaw >= 45 && absYaw <= 135) {
+            alongX = true;
+        } else if (maxX - minX >= maxZ - minZ) {
+            alongX = true;
+        } else {
+            alongX = false;
+        }
+
+        SweepPlan p = new SweepPlan();
+        p.layerY = layerY;
+        p.axis = alongX ? 0 : 1;
+        p.minX = minX; p.maxX = maxX; p.minZ = minZ; p.maxZ = maxZ;
+
+        Map<Integer, Row> rowMap = new HashMap<>();
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                BlockPos pos = new BlockPos(x, layerY, z);
+                BlockState st = client.level.getBlockState(pos);
+                if (!st.is(Blocks.SOUL_SAND) && !st.is(Blocks.NETHER_WART)) continue;
+                int key = alongX ? z : x;
+                Row r = rowMap.computeIfAbsent(key, Row::new);
+                r.sites.add(pos);
+            }
+        }
+        if (rowMap.isEmpty()) return null;
+
+        p.rows.addAll(rowMap.values());
+        p.rows.sort(Comparator.comparingInt(r -> r.rowCoord));
+        for (Row r : p.rows) {
+            if (alongX) {
+                r.sites.sort(Comparator.comparingInt(BlockPos::getX));
+            } else {
+                r.sites.sort(Comparator.comparingInt(BlockPos::getZ));
+            }
+        }
+
+        int playerCoord = alongX ? player.blockPosition().getZ() : player.blockPosition().getX();
+        int bestIdx = 0;
+        int bestDiff = Integer.MAX_VALUE;
+        for (int i = 0; i < p.rows.size(); i++) {
+            int d = Math.abs(p.rows.get(i).rowCoord - playerCoord);
+            if (d < bestDiff) {
+                bestDiff = d;
+                bestIdx = i;
+            }
+        }
+        p.rowIndex = bestIdx;
+
+        Row startRow = p.rows.get(bestIdx);
+        if (alongX) {
+            double toMin = Math.abs(player.getX() - startRow.sites.get(0).getX());
+            double toMax = Math.abs(player.getX() - startRow.sites.get(startRow.sites.size() - 1).getX());
+            p.dir = toMin <= toMax ? 1 : -1;
+        } else {
+            double toMin = Math.abs(player.getZ() - startRow.sites.get(0).getZ());
+            double toMax = Math.abs(player.getZ() - startRow.sites.get(startRow.sites.size() - 1).getZ());
+            p.dir = toMin <= toMax ? 1 : -1;
+        }
+        return p;
+    }
+
+    private static BlockPos pickNextTarget(Minecraft client, LocalPlayer player) {
+        if (plan == null) return null;
+        while (plan.rowIndex < plan.rows.size()) {
+            Row row = plan.rows.get(plan.rowIndex);
+            BlockPos candidate = pickInRow(row, player);
+            if (candidate != null) return candidate;
+
+            plan.rowIndex++;
+            if (plan.rowIndex >= plan.rows.size()) {
+                plan.finished = true;
+                return null;
+            }
+            plan.dir = -plan.dir;
+        }
+        plan.finished = true;
+        return null;
+    }
+
+    private static BlockPos pickInRow(Row row, LocalPlayer player) {
+        if (plan.axis == 0) {
+            BlockPos best = null;
+            if (plan.dir > 0) {
+                for (BlockPos s : row.sites) {
+                    if (plan.visited.contains(s)) continue;
+                    if (s.getX() + 0.5 >= player.getX() - 0.4) {
+                        if (best == null || s.getX() < best.getX()) best = s;
+                    }
+                }
+            } else {
+                for (BlockPos s : row.sites) {
+                    if (plan.visited.contains(s)) continue;
+                    if (s.getX() + 0.5 <= player.getX() + 0.4) {
+                        if (best == null || s.getX() > best.getX()) best = s;
+                    }
+                }
+            }
+            if (best != null) return best;
+            for (BlockPos s : row.sites) {
+                if (!plan.visited.contains(s)) return s;
+            }
+            return null;
+        } else {
+            BlockPos best = null;
+            if (plan.dir > 0) {
+                for (BlockPos s : row.sites) {
+                    if (plan.visited.contains(s)) continue;
+                    if (s.getZ() + 0.5 >= player.getZ() - 0.4) {
+                        if (best == null || s.getZ() < best.getZ()) best = s;
+                    }
+                }
+            } else {
+                for (BlockPos s : row.sites) {
+                    if (plan.visited.contains(s)) continue;
+                    if (s.getZ() + 0.5 <= player.getZ() + 0.4) {
+                        if (best == null || s.getZ() > best.getZ()) best = s;
+                    }
+                }
+            }
+            if (best != null) return best;
+            for (BlockPos s : row.sites) {
+                if (!plan.visited.contains(s)) return s;
+            }
+            return null;
+        }
+    }
+
+    private static int[] autoDetectBounds(Minecraft client, BlockPos start) {
+        if (client.level == null) return null;
+        Set<BlockPos> seen = new HashSet<>();
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        queue.add(start.immutable());
+        seen.add(start.immutable());
+        int minX = start.getX(), maxX = start.getX(), minZ = start.getZ(), maxZ = start.getZ();
+        int count = 0;
+        int limit = 2500;
+
+        while (!queue.isEmpty() && count < limit) {
+            BlockPos cur = queue.poll();
+            count++;
+            if (cur.getX() < minX) minX = cur.getX();
+            if (cur.getX() > maxX) maxX = cur.getX();
+            if (cur.getZ() < minZ) minZ = cur.getZ();
+            if (cur.getZ() > maxZ) maxZ = cur.getZ();
+
+            BlockState st = client.level.getBlockState(cur);
+            if (!st.is(Blocks.SOUL_SAND) && !st.is(Blocks.NETHER_WART)) continue;
+
+            int[][] dirs = {{1,0},{-1,0},{0,1},{0,-1}};
+            for (int[] d : dirs) {
+                BlockPos n = cur.offset(d[0], 0, d[1]);
+                if (seen.add(n)) queue.add(n);
+            }
+        }
+        if (count < 4) return null;
+        return new int[]{minX, maxX, minZ, maxZ};
+    }
+
+    private static boolean hasSpace(LocalPlayer player) {
+        var inv = player.getInventory();
+        int size = Math.min(inv.getContainerSize(), 36);
+        for (int i = 0; i < size; i++) {
+            ItemStack stack = inv.getItem(i);
+            if (stack.isEmpty()) return true;
+            if (stack.is(Items.NETHER_WART) && stack.getCount() < stack.getMaxStackSize()) return true;
+        }
+        return false;
+    }
+
+    private static boolean tryReadLaonongminSelection() {
+        if (Config.manualSelection) return Config.hasSelection();
+        List<Path> candidates = new ArrayList<>();
+        Path cfgDir = FabricLoader.getInstance().getConfigDir();
+        candidates.add(cfgDir.resolve("laonongmin.json"));
+        candidates.add(cfgDir.resolve("laonongmin.properties"));
+        candidates.add(cfgDir.resolve("laonongmin/client.json"));
+        candidates.add(cfgDir.resolve("laonongmin/config.json"));
+        candidates.add(cfgDir.resolve("laonongmin/laonongmin.json"));
+
+        Pattern numPat = Pattern.compile("-?\\d+");
+        for (Path p : candidates) {
+            if (!Files.exists(p)) continue;
+            try {
+                String text = Files.readString(p, StandardCharsets.UTF_8);
+                List<Integer> nums = new ArrayList<>();
+                Matcher m = numPat.matcher(text);
+                while (m.find() && nums.size() < 8) {
+                    try { nums.add(Integer.parseInt(m.group())); } catch (Exception ignored) {}
+                }
+                if (nums.size() >= 6) {
+                    Config.x1 = nums.get(0);
+                    Config.y1 = nums.get(1);
+                    Config.z1 = nums.get(2);
+                    Config.x2 = nums.get(3);
+                    Config.y2 = nums.get(4);
+                    Config.z2 = nums.get(5);
+                    Config.manualSelection = true;
+                    Config.save();
+                    return true;
+                }
+            } catch (Exception ignored) {}
+        }
+        return Config.hasSelection();
     }
 
     public static class Config {
         public static boolean enabled = false;
-        public static double scanRadius = 20.0;
-        public static int coverageRadius = 0;
-        public static long revisitCooldownMs = 15000L;
-        public static boolean onlyNetherWart = true;
+        public static boolean manualSelection = false;
+        public static int x1 = 0, y1 = 0, z1 = 0, x2 = 0, y2 = 0, z2 = 0;
         public static boolean pauseWhenFull = true;
         public static boolean highlightDrops = true;
+        public static boolean onlyNetherWart = true;
+
+        public static boolean hasSelection() {
+            return manualSelection && (x1 != 0 || z1 != 0 || x2 != 0 || z2 != 0);
+        }
 
         private static Path path() {
             return FabricLoader.getInstance().getConfigDir().resolve("autosweep.properties");
@@ -558,33 +635,39 @@ public class AutoSweepClient implements ClientModInitializer {
             try (InputStream in = Files.newInputStream(p)) {
                 prop.load(in);
                 enabled = Boolean.parseBoolean(prop.getProperty("enabled", "false"));
-                scanRadius = Double.parseDouble(prop.getProperty("scanRadius", "20.0"));
-                coverageRadius = Integer.parseInt(prop.getProperty("coverageRadius", "0"));
-                revisitCooldownMs = Long.parseLong(prop.getProperty("revisitCooldownMs", "15000"));
-                onlyNetherWart = Boolean.parseBoolean(prop.getProperty("onlyNetherWart", "true"));
+                manualSelection = Boolean.parseBoolean(prop.getProperty("manualSelection", "false"));
+                x1 = Integer.parseInt(prop.getProperty("x1", "0"));
+                y1 = Integer.parseInt(prop.getProperty("y1", "0"));
+                z1 = Integer.parseInt(prop.getProperty("z1", "0"));
+                x2 = Integer.parseInt(prop.getProperty("x2", "0"));
+                y2 = Integer.parseInt(prop.getProperty("y2", "0"));
+                z2 = Integer.parseInt(prop.getProperty("z2", "0"));
                 pauseWhenFull = Boolean.parseBoolean(prop.getProperty("pauseWhenFull", "true"));
                 highlightDrops = Boolean.parseBoolean(prop.getProperty("highlightDrops", "true"));
-            } catch (Exception ignored) {
-            }
+                onlyNetherWart = Boolean.parseBoolean(prop.getProperty("onlyNetherWart", "true"));
+            } catch (Exception ignored) {}
         }
 
         public static void save() {
             Path p = path();
             Properties prop = new Properties();
             prop.setProperty("enabled", String.valueOf(enabled));
-            prop.setProperty("scanRadius", String.valueOf(scanRadius));
-            prop.setProperty("coverageRadius", String.valueOf(coverageRadius));
-            prop.setProperty("revisitCooldownMs", String.valueOf(revisitCooldownMs));
-            prop.setProperty("onlyNetherWart", String.valueOf(onlyNetherWart));
+            prop.setProperty("manualSelection", String.valueOf(manualSelection));
+            prop.setProperty("x1", String.valueOf(x1));
+            prop.setProperty("y1", String.valueOf(y1));
+            prop.setProperty("z1", String.valueOf(z1));
+            prop.setProperty("x2", String.valueOf(x2));
+            prop.setProperty("y2", String.valueOf(y2));
+            prop.setProperty("z2", String.valueOf(z2));
             prop.setProperty("pauseWhenFull", String.valueOf(pauseWhenFull));
             prop.setProperty("highlightDrops", String.valueOf(highlightDrops));
+            prop.setProperty("onlyNetherWart", String.valueOf(onlyNetherWart));
             try {
                 Files.createDirectories(p.getParent());
                 try (OutputStream out = Files.newOutputStream(p)) {
                     prop.store(out, "AutoSweep Config");
                 }
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
         }
     }
 
@@ -599,41 +682,14 @@ public class AutoSweepClient implements ClientModInitializer {
             int y = this.height / 4;
 
             this.addRenderableWidget(Button.builder(
-                    Component.literal("扫田拾取: " + (Config.enabled ? "§a开启" : "§c关闭")),
+                    Component.literal("扫田: " + (Config.enabled ? "§a开" : "§c关")),
                     b -> {
                         Config.enabled = !Config.enabled;
-                        if (!Config.enabled) {
-                            pausedByFull = false;
-                            currentTarget = null;
-                            resetSweepState();
-                            resetMovementState(Minecraft.getInstance());
-                        }
+                        if (!Config.enabled) resetSweep(Minecraft.getInstance());
                         Config.save();
-                        b.setMessage(Component.literal("扫田拾取: " + (Config.enabled ? "§a开启" : "§c关闭")));
+                        b.setMessage(Component.literal("扫田: " + (Config.enabled ? "§a开" : "§c关")));
                     }
             ).bounds(cx - 110, y, 220, 20).build());
-
-            this.addRenderableWidget(Button.builder(
-                    Component.literal("扫描半径: " + (int) Config.scanRadius + " 格"),
-                    b -> {
-                        if (Config.scanRadius < 32) {
-                            Config.scanRadius += 4;
-                        } else {
-                            Config.scanRadius = 8;
-                        }
-                        Config.save();
-                        b.setMessage(Component.literal("扫描半径: " + (int) Config.scanRadius + " 格"));
-                    }
-            ).bounds(cx - 110, y + 24, 220, 20).build());
-
-            this.addRenderableWidget(Button.builder(
-                    Component.literal("覆盖半径: " + Config.coverageRadius + " 格"),
-                    b -> {
-                        Config.coverageRadius = (Config.coverageRadius + 1) % 3;
-                        Config.save();
-                        b.setMessage(Component.literal("覆盖半径: " + Config.coverageRadius + " 格"));
-                    }
-            ).bounds(cx - 110, y + 48, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("满包自动暂停: " + (Config.pauseWhenFull ? "§a开" : "§c关")),
@@ -642,7 +698,7 @@ public class AutoSweepClient implements ClientModInitializer {
                         Config.save();
                         b.setMessage(Component.literal("满包自动暂停: " + (Config.pauseWhenFull ? "§a开" : "§c关")));
                     }
-            ).bounds(cx - 110, y + 72, 220, 20).build());
+            ).bounds(cx - 110, y + 24, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("高亮可见掉落物: " + (Config.highlightDrops ? "§a开" : "§c关")),
@@ -651,23 +707,7 @@ public class AutoSweepClient implements ClientModInitializer {
                         Config.save();
                         b.setMessage(Component.literal("高亮可见掉落物: " + (Config.highlightDrops ? "§a开" : "§c关")));
                     }
-            ).bounds(cx - 110, y + 96, 220, 20).build());
+            ).bounds(cx - 110, y + 48, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
-                    Component.literal("重置已扫记录（重扫当前层）"),
-                    b -> {
-                        visitedBlocks.clear();
-                        skippedBlocks.clear();
-                        currentTarget = null;
-                        resetSweepState();
-                        b.setMessage(Component.literal("§a已重置，将重扫当前层"));
-                    }
-            ).bounds(cx - 110, y + 126, 220, 20).build());
-
-            this.addRenderableWidget(Button.builder(
-                    Component.literal("完成"),
-                    b -> this.onClose()
-            ).bounds(cx - 110, y + 160, 220, 20).build());
-        }
-    }
-}
+                    Component.lit
