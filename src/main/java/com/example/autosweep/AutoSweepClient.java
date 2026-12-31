@@ -26,7 +26,6 @@ import net.minecraft.world.phys.Vec3;
 
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -38,8 +37,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 public class AutoSweepClient implements ClientModInitializer {
     private static boolean autoDriving = false;
@@ -55,17 +52,18 @@ public class AutoSweepClient implements ClientModInitializer {
     private static int blockedTicks = 0;
     private static int avoidTicks = 0;
     private static int avoidSign = 1;
-    private static int lastFeetY = Integer.MIN_VALUE;
 
     private static class Row {
-        final int rowCoord; // Z if axis==0, X if axis==1
+        final int rowCoord;
         final List<BlockPos> sites = new ArrayList<>();
-        Row(int rowCoord) { this.rowCoord = rowCoord; }
+        Row(int rowCoord) {
+            this.rowCoord = rowCoord;
+        }
     }
 
     private static class SweepPlan {
         int layerY;
-        int axis; // 0: walk along X (rows are Z), 1: walk along Z (rows are X)
+        int axis;
         int minX, maxX, minZ, maxZ;
         final List<Row> rows = new ArrayList<>();
         int rowIndex = 0;
@@ -77,7 +75,6 @@ public class AutoSweepClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         Config.load();
-        tryReadLaonongminSelection();
 
         InputConstants.Key keyG = InputConstants.getKey("key.keyboard.g");
         InputConstants.Key keyO = InputConstants.getKey("key.keyboard.o");
@@ -98,9 +95,8 @@ public class AutoSweepClient implements ClientModInitializer {
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             if (client.player != null) {
-                tryReadLaonongminSelection();
                 client.player.sendSystemMessage(Component.literal(
-                        "§a[AutoSweep] 1.7 割草机蛇形扫田已加载！G 开关 / O 设置，扫完一排自动换下一排掉头"
+                        "§a[AutoSweep] 1.7 割草机蛇形扫田已加载！G 开关 / O 设置"
                 ));
             }
         });
@@ -152,14 +148,6 @@ public class AutoSweepClient implements ClientModInitializer {
                                     Config.save();
                                     plan = null;
                                     context.getSource().sendFeedback(Component.literal("§a角点2: " + p.getX() + ", " + p.getY() + ", " + p.getZ()));
-                                    return 1;
-                                }))
-                                .then(ClientCommands.literal("readlaonongmin").executes(context -> {
-                                    boolean ok = tryReadLaonongminSelection();
-                                    plan = null;
-                                    context.getSource().sendFeedback(Component.literal(ok
-                                            ? "§a已读取老农民选区: " + Config.x1 + "," + Config.z1 + " -> " + Config.x2 + "," + Config.z2
-                                            : "§c未找到老农民选区，请用 /autosweep pos1 和 pos2"));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("reset").executes(context -> {
@@ -265,13 +253,7 @@ public class AutoSweepClient implements ClientModInitializer {
             }
             int layerY = below.getY();
 
-            if (lastFeetY != layerY) {
-                lastFeetY = layerY;
-                plan = null;
-                currentTarget = null;
-            }
-
-            if (plan == null || plan.finished && plan.layerY != layerY) {
+            if (plan == null || plan.layerY != layerY) {
                 plan = buildPlan(client, player, layerY);
                 currentTarget = null;
                 blockedTicks = 0;
@@ -279,7 +261,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 if (plan == null || plan.rows.isEmpty()) {
                     stopMoving(client);
                     if (messageCooldown <= 0) {
-                        player.sendSystemMessage(Component.literal("§c[AutoSweep] 当前层没找到灵魂沙/地狱疣，检查选区或先站到田上。"));
+                        player.sendSystemMessage(Component.literal("§c[AutoSweep] 当前层没找到灵魂沙/地狱疣。"));
                         messageCooldown = 100;
                     }
                     return;
@@ -289,14 +271,14 @@ public class AutoSweepClient implements ClientModInitializer {
             if (plan.finished) {
                 stopMoving(client);
                 if (messageCooldown <= 0) {
-                    player.sendSystemMessage(Component.literal("§a[AutoSweep] 本层扫完。要换层直接手动走上去/跳上去，会自动按新层继续。"));
+                    player.sendSystemMessage(Component.literal("§a[AutoSweep] 本层扫完。换层后会自动按新层继续。"));
                     messageCooldown = 100;
                 }
                 return;
             }
 
             if (currentTarget == null) {
-                currentTarget = pickNextTarget(client, player);
+                currentTarget = pickNextTarget(player);
                 if (currentTarget == null) {
                     plan.finished = true;
                     stopMoving(client);
@@ -364,7 +346,6 @@ public class AutoSweepClient implements ClientModInitializer {
             pausedByFull = false;
             resetSweep(client);
         } else {
-            tryReadLaonongminSelection();
             plan = null;
             currentTarget = null;
         }
@@ -380,20 +361,18 @@ public class AutoSweepClient implements ClientModInitializer {
     }
 
     private static void stopMoving(Minecraft client) {
-        if (autoDriving || client.options.keyUp.isDown() || client.options.keyJump.isDown()) {
-            if (autoDriving) {
-                client.options.keyUp.setDown(false);
-                client.options.keySprint.setDown(false);
-                client.options.keyJump.setDown(false);
-            }
-            autoDriving = false;
+        if (autoDriving) {
+            client.options.keyUp.setDown(false);
+            client.options.keySprint.setDown(false);
+            client.options.keyJump.setDown(false);
         }
+        autoDriving = false;
     }
 
     private static SweepPlan buildPlan(Minecraft client, LocalPlayer player, int layerY) {
         int minX, maxX, minZ, maxZ;
 
-        if (Config.manualSelection && Config.x1 != 0 && Config.x2 != 0 || Config.hasSelection()) {
+        if (Config.hasSelection()) {
             minX = Math.min(Config.x1, Config.x2);
             maxX = Math.max(Config.x1, Config.x2);
             minZ = Math.min(Config.z1, Config.z2);
@@ -401,7 +380,10 @@ public class AutoSweepClient implements ClientModInitializer {
         } else {
             int[] bounds = autoDetectBounds(client, player.blockPosition().below());
             if (bounds == null) return null;
-            minX = bounds[0]; maxX = bounds[1]; minZ = bounds[2]; maxZ = bounds[3];
+            minX = bounds[0];
+            maxX = bounds[1];
+            minZ = bounds[2];
+            maxZ = bounds[3];
         }
 
         boolean alongX;
@@ -409,16 +391,17 @@ public class AutoSweepClient implements ClientModInitializer {
         float absYaw = Math.abs(yaw);
         if (absYaw >= 45 && absYaw <= 135) {
             alongX = true;
-        } else if (maxX - minX >= maxZ - minZ) {
-            alongX = true;
         } else {
-            alongX = false;
+            alongX = (maxX - minX) >= (maxZ - minZ);
         }
 
         SweepPlan p = new SweepPlan();
         p.layerY = layerY;
         p.axis = alongX ? 0 : 1;
-        p.minX = minX; p.maxX = maxX; p.minZ = minZ; p.maxZ = maxZ;
+        p.minX = minX;
+        p.maxX = maxX;
+        p.minZ = minZ;
+        p.maxZ = maxZ;
 
         Map<Integer, Row> rowMap = new HashMap<>();
         for (int x = minX; x <= maxX; x++) {
@@ -468,7 +451,7 @@ public class AutoSweepClient implements ClientModInitializer {
         return p;
     }
 
-    private static BlockPos pickNextTarget(Minecraft client, LocalPlayer player) {
+    private static BlockPos pickNextTarget(LocalPlayer player) {
         if (plan == null) return null;
         while (plan.rowIndex < plan.rows.size()) {
             Row row = plan.rows.get(plan.rowIndex);
@@ -555,7 +538,7 @@ public class AutoSweepClient implements ClientModInitializer {
             BlockState st = client.level.getBlockState(cur);
             if (!st.is(Blocks.SOUL_SAND) && !st.is(Blocks.NETHER_WART)) continue;
 
-            int[][] dirs = {{1,0},{-1,0},{0,1},{0,-1}};
+            int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
             for (int[] d : dirs) {
                 BlockPos n = cur.offset(d[0], 0, d[1]);
                 if (seen.add(n)) queue.add(n);
@@ -574,42 +557,6 @@ public class AutoSweepClient implements ClientModInitializer {
             if (stack.is(Items.NETHER_WART) && stack.getCount() < stack.getMaxStackSize()) return true;
         }
         return false;
-    }
-
-    private static boolean tryReadLaonongminSelection() {
-        if (Config.manualSelection) return Config.hasSelection();
-        List<Path> candidates = new ArrayList<>();
-        Path cfgDir = FabricLoader.getInstance().getConfigDir();
-        candidates.add(cfgDir.resolve("laonongmin.json"));
-        candidates.add(cfgDir.resolve("laonongmin.properties"));
-        candidates.add(cfgDir.resolve("laonongmin/client.json"));
-        candidates.add(cfgDir.resolve("laonongmin/config.json"));
-        candidates.add(cfgDir.resolve("laonongmin/laonongmin.json"));
-
-        Pattern numPat = Pattern.compile("-?\\d+");
-        for (Path p : candidates) {
-            if (!Files.exists(p)) continue;
-            try {
-                String text = Files.readString(p, StandardCharsets.UTF_8);
-                List<Integer> nums = new ArrayList<>();
-                Matcher m = numPat.matcher(text);
-                while (m.find() && nums.size() < 8) {
-                    try { nums.add(Integer.parseInt(m.group())); } catch (Exception ignored) {}
-                }
-                if (nums.size() >= 6) {
-                    Config.x1 = nums.get(0);
-                    Config.y1 = nums.get(1);
-                    Config.z1 = nums.get(2);
-                    Config.x2 = nums.get(3);
-                    Config.y2 = nums.get(4);
-                    Config.z2 = nums.get(5);
-                    Config.manualSelection = true;
-                    Config.save();
-                    return true;
-                }
-            } catch (Exception ignored) {}
-        }
-        return Config.hasSelection();
     }
 
     public static class Config {
@@ -645,7 +592,8 @@ public class AutoSweepClient implements ClientModInitializer {
                 pauseWhenFull = Boolean.parseBoolean(prop.getProperty("pauseWhenFull", "true"));
                 highlightDrops = Boolean.parseBoolean(prop.getProperty("highlightDrops", "true"));
                 onlyNetherWart = Boolean.parseBoolean(prop.getProperty("onlyNetherWart", "true"));
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         }
 
         public static void save() {
@@ -667,7 +615,8 @@ public class AutoSweepClient implements ClientModInitializer {
                 try (OutputStream out = Files.newOutputStream(p)) {
                     prop.store(out, "AutoSweep Config");
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -710,4 +659,18 @@ public class AutoSweepClient implements ClientModInitializer {
             ).bounds(cx - 110, y + 48, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
-                    Component.lit
+                    Component.literal("重置本层进度"),
+                    b -> {
+                        plan = null;
+                        currentTarget = null;
+                        b.setMessage(Component.literal("§a已重置本层进度"));
+                    }
+            ).bounds(cx - 110, y + 84, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("完成"),
+                    b -> this.onClose()
+            ).bounds(cx - 110, y + 118, 220, 20).build());
+        }
+    }
+}
