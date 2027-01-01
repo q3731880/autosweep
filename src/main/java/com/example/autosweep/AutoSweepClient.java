@@ -74,7 +74,8 @@ public class AutoSweepClient implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
-        Config.load();
+        // 自动清理旧坐标，不再沿用以前的选区
+        Config.resetOldSelectionAndLoad();
 
         InputConstants.Key keyG = InputConstants.getKey("key.keyboard.g");
         InputConstants.Key keyO = InputConstants.getKey("key.keyboard.o");
@@ -96,7 +97,7 @@ public class AutoSweepClient implements ClientModInitializer {
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             if (client.player != null) {
                 client.player.sendSystemMessage(Component.literal(
-                        "§a[AutoSweep] 1.7 割草机蛇形扫田已加载！G 开关 / O 设置"
+                        "§a[AutoSweep] 1.7.1 已加载，旧选区已自动清理！站在灵魂沙上按 G 开启"
                 ));
             }
         });
@@ -155,12 +156,10 @@ public class AutoSweepClient implements ClientModInitializer {
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("clear").executes(context -> {
-                                    Config.manualSelection = false;
-                                    Config.x1 = Config.x2 = Config.y1 = Config.y2 = Config.z1 = Config.z2 = 0;
-                                    Config.save();
+                                    Config.clearSelection();
                                     plan = null;
                                     currentTarget = null;
-                                    context.getSource().sendFeedback(Component.literal("§a已清除旧选区坐标，改用自动识别脚下灵魂沙"));
+                                    context.getSource().sendFeedback(Component.literal("§a已清除旧选区坐标，自动识别脚下灵魂沙"));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("reset").executes(context -> {
@@ -264,7 +263,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 stopMoving(client);
                 if (messageCooldown <= 0) {
                     player.sendSystemMessage(Component.literal(
-                            "§c[AutoSweep] 脚下不是灵魂沙/地狱疣: below="
+                            "§c[AutoSweep] 请站在灵魂沙/地狱疣上再开启: below="
                                     + below.getX() + "," + below.getY() + "," + below.getZ()
                                     + " block=" + belowState.getBlock()
                     ));
@@ -283,14 +282,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 if (plan == null || plan.rows.isEmpty()) {
                     stopMoving(client);
                     if (messageCooldown <= 0) {
-                        player.sendSystemMessage(Component.literal(
-                                "§c[AutoSweep] 没找到灵魂沙/地狱疣。below="
-                                        + below.getX() + "," + below.getY() + "," + below.getZ()
-                                        + " block=" + belowState.getBlock()
-                                        + " sel=" + Config.hasSelection()
-                                        + " x1=" + Config.x1 + ",z1=" + Config.z1
-                                        + " x2=" + Config.x2 + ",z2=" + Config.z2
-                        ));
+                        player.sendSystemMessage(Component.literal("§c[AutoSweep] 当前层没找到灵魂沙/地狱疣。"));
                         messageCooldown = 100;
                     }
                     return;
@@ -408,26 +400,6 @@ public class AutoSweepClient implements ClientModInitializer {
             maxX = Math.max(Config.x1, Config.x2);
             minZ = Math.min(Config.z1, Config.z2);
             maxZ = Math.max(Config.z1, Config.z2);
-
-            boolean any = false;
-            for (int x = minX; x <= maxX && !any; x++) {
-                for (int z = minZ; z <= maxZ; z++) {
-                    BlockState s = client.level.getBlockState(new BlockPos(x, layerY, z));
-                    if (s.is(Blocks.SOUL_SAND) || s.is(Blocks.NETHER_WART)) {
-                        any = true;
-                        break;
-                    }
-                }
-            }
-            if (!any) {
-                BlockPos startPos = new BlockPos(player.blockPosition().getX(), layerY, player.blockPosition().getZ());
-                int[] bounds = autoDetectBounds(client, startPos);
-                if (bounds == null) return null;
-                minX = bounds[0];
-                maxX = bounds[1];
-                minZ = bounds[2];
-                maxZ = bounds[3];
-            }
         } else {
             BlockPos startPos = new BlockPos(player.blockPosition().getX(), layerY, player.blockPosition().getZ());
             int[] bounds = autoDetectBounds(client, startPos);
@@ -624,8 +596,20 @@ public class AutoSweepClient implements ClientModInitializer {
             return manualSelection;
         }
 
+        public static void clearSelection() {
+            manualSelection = false;
+            x1 = x2 = y1 = y2 = z1 = z2 = 0;
+            save();
+        }
+
         private static Path path() {
             return FabricLoader.getInstance().getConfigDir().resolve("autosweep.properties");
+        }
+
+        public static void resetOldSelectionAndLoad() {
+            load();
+            // 强制清理旧存档留下的选区坐标
+            clearSelection();
         }
 
         public static void load() {
@@ -714,9 +698,7 @@ public class AutoSweepClient implements ClientModInitializer {
             this.addRenderableWidget(Button.builder(
                     Component.literal("清除旧选区并重置"),
                     b -> {
-                        Config.manualSelection = false;
-                        Config.x1 = Config.x2 = Config.y1 = Config.y2 = Config.z1 = Config.z2 = 0;
-                        Config.save();
+                        Config.clearSelection();
                         plan = null;
                         currentTarget = null;
                         b.setMessage(Component.literal("§a已清除旧选区，将自动识别脚下灵魂沙"));
