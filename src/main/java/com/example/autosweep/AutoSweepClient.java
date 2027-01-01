@@ -28,7 +28,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -74,7 +73,7 @@ public class AutoSweepClient implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
-        Config.resetOldSelectionAndLoad();
+        Config.load();
 
         InputConstants.Key keyG = InputConstants.getKey("key.keyboard.g");
         InputConstants.Key keyO = InputConstants.getKey("key.keyboard.o");
@@ -95,8 +94,11 @@ public class AutoSweepClient implements ClientModInitializer {
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             if (client.player != null) {
+                String sel = Config.hasSelection()
+                        ? "§a选区已保存 (" + Config.x1 + "," + Config.z1 + ")→(" + Config.x2 + "," + Config.z2 + ")"
+                        : "§e还没设置选区，站在田两角输入 /autosweep pos1 和 /autosweep pos2";
                 client.player.sendSystemMessage(Component.literal(
-                        "§a[AutoSweep] 1.8 已修复灵魂沙高度判定，站在田上按 G 开启蛇形扫田"
+                        "§a[AutoSweep] 1.9 已加载！" + sel
                 ));
             }
         });
@@ -129,7 +131,7 @@ public class AutoSweepClient implements ClientModInitializer {
                                 .then(ClientCommands.literal("pos1").executes(context -> {
                                     Minecraft client = Minecraft.getInstance();
                                     if (client.player == null) return 0;
-                                    BlockPos p = client.player.blockPosition();
+                                    BlockPos p = findNearestFarmSite(client, client.player);
                                     Config.x1 = p.getX();
                                     Config.y1 = p.getY();
                                     Config.z1 = p.getZ();
@@ -137,13 +139,15 @@ public class AutoSweepClient implements ClientModInitializer {
                                     Config.save();
                                     plan = null;
                                     currentTarget = null;
-                                    context.getSource().sendFeedback(Component.literal("§a角点1: " + p.getX() + ", " + p.getY() + ", " + p.getZ()));
+                                    context.getSource().sendFeedback(Component.literal(
+                                            "§a角点1(灵魂沙): " + p.getX() + ", " + p.getY() + ", " + p.getZ()
+                                    ));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("pos2").executes(context -> {
                                     Minecraft client = Minecraft.getInstance();
                                     if (client.player == null) return 0;
-                                    BlockPos p = client.player.blockPosition();
+                                    BlockPos p = findNearestFarmSite(client, client.player);
                                     Config.x2 = p.getX();
                                     Config.y2 = p.getY();
                                     Config.z2 = p.getZ();
@@ -151,20 +155,30 @@ public class AutoSweepClient implements ClientModInitializer {
                                     Config.save();
                                     plan = null;
                                     currentTarget = null;
-                                    context.getSource().sendFeedback(Component.literal("§a角点2: " + p.getX() + ", " + p.getY() + ", " + p.getZ()));
+                                    context.getSource().sendFeedback(Component.literal(
+                                            "§a角点2(灵魂沙): " + p.getX() + ", " + p.getY() + ", " + p.getZ()
+                                    ));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("clear").executes(context -> {
                                     Config.clearSelection();
                                     plan = null;
                                     currentTarget = null;
-                                    context.getSource().sendFeedback(Component.literal("§a已清除选区，将自动识别灵魂沙"));
+                                    context.getSource().sendFeedback(Component.literal("§a已清除选区"));
+                                    return 1;
+                                }))
+                                .then(ClientCommands.literal("status").executes(context -> {
+                                    context.getSource().sendFeedback(Component.literal(
+                                            Config.hasSelection()
+                                                    ? "§a选区: (" + Config.x1 + "," + Config.y1 + "," + Config.z1 + ") → (" + Config.x2 + "," + Config.y2 + "," + Config.z2 + ")"
+                                                    : "§c还没有选区，用 /autosweep pos1 /autosweep pos2 设置"
+                                    ));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("reset").executes(context -> {
                                     plan = null;
                                     currentTarget = null;
-                                    context.getSource().sendFeedback(Component.literal("AutoSweep 已重置当前层扫田进度"));
+                                    context.getSource().sendFeedback(Component.literal("AutoSweep 已重置扫田进度"));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("settings").executes(context -> {
@@ -256,16 +270,23 @@ public class AutoSweepClient implements ClientModInitializer {
                 player.sendSystemMessage(Component.literal("§a[AutoSweep] 背包有空位，继续。"));
             }
 
-            BlockPos basePos = findFarmBase(client, player);
+            if (!Config.hasSelection()) {
+                stopMoving(client);
+                if (messageCooldown <= 0) {
+                    player.sendSystemMessage(Component.literal(
+                            "§c[AutoSweep] 还没选区：站在田两个角，分别输入 /autosweep pos1 和 /autosweep pos2"
+                    ));
+                    messageCooldown = 100;
+                }
+                return;
+            }
+
+            BlockPos basePos = findLayerInSelection(client, player);
             if (basePos == null) {
                 stopMoving(client);
                 if (messageCooldown <= 0) {
-                    BlockPos p = player.blockPosition();
                     player.sendSystemMessage(Component.literal(
-                            "§c[AutoSweep] 未识别到灵魂沙/地狱疣: pos="
-                                    + p.getX() + "," + p.getY() + "," + p.getZ()
-                                    + " feet=" + client.level.getBlockState(p).getBlock()
-                                    + " below=" + client.level.getBlockState(p.below()).getBlock()
+                            "§c[AutoSweep] 选区内没找到灵魂沙/地狱疣，用 /autosweep pos1 /autosweep pos2 重新设置"
                     ));
                     messageCooldown = 100;
                 }
@@ -275,14 +296,14 @@ public class AutoSweepClient implements ClientModInitializer {
             int layerY = basePos.getY();
 
             if (plan == null || plan.layerY != layerY) {
-                plan = buildPlan(client, player, basePos, layerY);
+                plan = buildPlan(client, player, layerY);
                 currentTarget = null;
                 blockedTicks = 0;
                 avoidTicks = 0;
                 if (plan == null || plan.rows.isEmpty()) {
                     stopMoving(client);
                     if (messageCooldown <= 0) {
-                        player.sendSystemMessage(Component.literal("§c[AutoSweep] 当前层没找到可扫站点。"));
+                        player.sendSystemMessage(Component.literal("§c[AutoSweep] 这一层没有可扫站点。"));
                         messageCooldown = 100;
                     }
                     return;
@@ -292,7 +313,7 @@ public class AutoSweepClient implements ClientModInitializer {
             if (plan.finished) {
                 stopMoving(client);
                 if (messageCooldown <= 0) {
-                    player.sendSystemMessage(Component.literal("§a[AutoSweep] 本层扫完。换层后会自动继续。"));
+                    player.sendSystemMessage(Component.literal("§a[AutoSweep] 本层扫完。换层后会自动按新层继续。"));
                     messageCooldown = 100;
                 }
                 return;
@@ -367,23 +388,52 @@ public class AutoSweepClient implements ClientModInitializer {
         });
     }
 
-    private static BlockPos findFarmBase(Minecraft client, LocalPlayer player) {
+    private static BlockPos findNearestFarmSite(Minecraft client, LocalPlayer player) {
         BlockPos p = player.blockPosition();
-        BlockPos[] cands = new BlockPos[]{ p, p.below(), p.above(), p.below(2) };
-        for (BlockPos c : cands) {
+        for (int dy = 0; dy >= -5; dy--) {
+            BlockPos c = p.offset(0, dy, 0);
             BlockState st = client.level.getBlockState(c);
-            if (st.is(Blocks.SOUL_SAND)) {
-                return c;
-            }
+            if (st.is(Blocks.SOUL_SAND)) return c;
             if (st.is(Blocks.NETHER_WART)) {
                 BlockPos b = c.below();
-                if (client.level.getBlockState(b).is(Blocks.SOUL_SAND)) {
-                    return b;
-                }
-                return c;
+                if (client.level.getBlockState(b).is(Blocks.SOUL_SAND)) return b;
             }
         }
-        return null;
+        return p;
+    }
+
+    private static BlockPos findLayerInSelection(Minecraft client, LocalPlayer player) {
+        int minX = Math.min(Config.x1, Config.x2);
+        int maxX = Math.max(Config.x1, Config.x2);
+        int minZ = Math.min(Config.z1, Config.z2);
+        int maxZ = Math.max(Config.z1, Config.z2);
+        int minY = Math.min(Config.y1, Config.y2);
+        int maxY = Math.max(Config.y1, Config.y2);
+        int playerY = player.blockPosition().getY();
+
+        BlockPos best = null;
+        int bestDist = Integer.MAX_VALUE;
+        for (int y = minY; y <= maxY; y++) {
+            for (int x = minX; x <= maxX; x++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    BlockState st = client.level.getBlockState(pos);
+                    BlockPos site = null;
+                    if (st.is(Blocks.SOUL_SAND)) {
+                        site = pos;
+                    } else if (st.is(Blocks.NETHER_WART) && client.level.getBlockState(pos.below()).is(Blocks.SOUL_SAND)) {
+                        site = pos.below();
+                    }
+                    if (site == null) continue;
+                    int d = Math.abs(site.getY() - playerY);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        best = site;
+                    }
+                }
+            }
+        }
+        return best;
     }
 
     private static void toggleEnabled(Minecraft client) {
@@ -417,38 +467,11 @@ public class AutoSweepClient implements ClientModInitializer {
         autoDriving = false;
     }
 
-    private static SweepPlan buildPlan(Minecraft client, LocalPlayer player, BlockPos basePos, int layerY) {
-        int minX = 0, maxX = 0, minZ = 0, maxZ = 0;
-        boolean useManual = false;
-
-        if (Config.hasSelection()) {
-            minX = Math.min(Config.x1, Config.x2);
-            maxX = Math.max(Config.x1, Config.x2);
-            minZ = Math.min(Config.z1, Config.z2);
-            maxZ = Math.max(Config.z1, Config.z2);
-            boolean any = false;
-            for (int x = minX; x <= maxX && !any; x++) {
-                for (int z = minZ; z <= maxZ; z++) {
-                    BlockState s = client.level.getBlockState(new BlockPos(x, layerY, z));
-                    if (s.is(Blocks.SOUL_SAND) || s.is(Blocks.NETHER_WART)) {
-                        any = true;
-                        break;
-                    }
-                }
-            }
-            if (any) {
-                useManual = true;
-            }
-        }
-
-        if (!useManual) {
-            int[] bounds = autoDetectBounds(client, basePos);
-            if (bounds == null) return null;
-            minX = bounds[0];
-            maxX = bounds[1];
-            minZ = bounds[2];
-            maxZ = bounds[3];
-        }
+    private static SweepPlan buildPlan(Minecraft client, LocalPlayer player, int layerY) {
+        int minX = Math.min(Config.x1, Config.x2);
+        int maxX = Math.max(Config.x1, Config.x2);
+        int minZ = Math.min(Config.z1, Config.z2);
+        int maxZ = Math.max(Config.z1, Config.z2);
 
         float yaw = Mth.wrapDegrees(player.getYRot());
         float absYaw = Math.abs(yaw);
@@ -574,37 +597,6 @@ public class AutoSweepClient implements ClientModInitializer {
         }
     }
 
-    private static int[] autoDetectBounds(Minecraft client, BlockPos start) {
-        if (client.level == null) return null;
-        Set<BlockPos> seen = new HashSet<>();
-        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
-        queue.add(start.immutable());
-        seen.add(start.immutable());
-        int minX = start.getX(), maxX = start.getX(), minZ = start.getZ(), maxZ = start.getZ();
-        int count = 0;
-        int limit = 6000;
-
-        while (!queue.isEmpty() && count < limit) {
-            BlockPos cur = queue.poll();
-            count++;
-            if (cur.getX() < minX) minX = cur.getX();
-            if (cur.getX() > maxX) maxX = cur.getX();
-            if (cur.getZ() < minZ) minZ = cur.getZ();
-            if (cur.getZ() > maxZ) maxZ = cur.getZ();
-
-            BlockState st = client.level.getBlockState(cur);
-            if (!st.is(Blocks.SOUL_SAND) && !st.is(Blocks.NETHER_WART)) continue;
-
-            int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-            for (int[] d : dirs) {
-                BlockPos n = cur.offset(d[0], 0, d[1]);
-                if (seen.add(n)) queue.add(n);
-            }
-        }
-        if (count < 4) return null;
-        return new int[]{minX, maxX, minZ, maxZ};
-    }
-
     private static boolean hasSpace(LocalPlayer player) {
         var inv = player.getInventory();
         int size = Math.min(inv.getContainerSize(), 36);
@@ -625,7 +617,7 @@ public class AutoSweepClient implements ClientModInitializer {
         public static boolean onlyNetherWart = true;
 
         public static boolean hasSelection() {
-            return manualSelection;
+            return manualSelection && (x1 != 0 || z1 != 0 || x2 != 0 || z2 != 0);
         }
 
         public static void clearSelection() {
@@ -636,11 +628,6 @@ public class AutoSweepClient implements ClientModInitializer {
 
         private static Path path() {
             return FabricLoader.getInstance().getConfigDir().resolve("autosweep.properties");
-        }
-
-        public static void resetOldSelectionAndLoad() {
-            load();
-            clearSelection();
         }
 
         public static void load() {
@@ -727,12 +714,12 @@ public class AutoSweepClient implements ClientModInitializer {
             ).bounds(cx - 110, y + 48, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
-                    Component.literal("清除旧选区并重置"),
+                    Component.literal("清除选区"),
                     b -> {
                         Config.clearSelection();
                         plan = null;
                         currentTarget = null;
-                        b.setMessage(Component.literal("§a已清除选区，将自动识别脚下灵魂沙"));
+                        b.setMessage(Component.literal("§a已清除选区"));
                     }
             ).bounds(cx - 110, y + 84, 220, 20).build());
 
