@@ -14,8 +14,9 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
-import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -252,10 +253,8 @@ public class AutoSweepClient implements ClientModInitializer {
                 }
             }
 
-            // 自动吃副手食物
             handleAutoEat(client, player);
 
-            // 自动挖矿模式
             if (Config.mineEnabled) {
                 handleAutoMine(client, player);
                 return;
@@ -287,7 +286,6 @@ public class AutoSweepClient implements ClientModInitializer {
                 return;
             }
 
-            // 满包处理：记录断点，暂停；腾空后自动回到断点
             if (!hasSpace(player)) {
                 if (resumePos == null) {
                     resumePos = player.position();
@@ -428,7 +426,6 @@ public class AutoSweepClient implements ClientModInitializer {
                 blockedTicks = Math.max(0, blockedTicks - 1);
             }
 
-            // 平滑转头 + 固定俯仰角，防上下抖动
             float baseYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
             float yawOffset = 0.0F;
             if (avoidTicks > 0) {
@@ -452,7 +449,7 @@ public class AutoSweepClient implements ClientModInitializer {
     private static void handleAutoEat(Minecraft client, LocalPlayer player) {
         if (player.getFoodData().getFoodLevel() < 18) {
             ItemStack off = player.getOffhandItem();
-            if (!off.isEmpty() && off.isEdible()) {
+            if (!off.isEmpty() && off.has(DataComponents.FOOD)) {
                 client.options.keyUse.setDown(true);
                 autoEating = true;
                 return;
@@ -494,7 +491,6 @@ public class AutoSweepClient implements ClientModInitializer {
         double dx = center.x - player.getX();
         double dy = center.y - (player.getY() + player.getEyeHeight());
         double dz = center.z - player.getZ();
-        double horizSq = dx * dx + dz * dz;
         double dist = Math.sqrt(player.distanceToSqr(center));
 
         faceToward(player, dx, dy, dz);
@@ -517,15 +513,9 @@ public class AutoSweepClient implements ClientModInitializer {
     }
 
     private static boolean isMineTarget(BlockState st) {
-        return st.is(BlockTags.COAL_ORES)
-                || st.is(BlockTags.IRON_ORES)
-                || st.is(BlockTags.COPPER_ORES)
-                || st.is(BlockTags.GOLD_ORES)
-                || st.is(BlockTags.REDSTONE_ORES)
-                || st.is(BlockTags.LAPIS_ORES)
-                || st.is(BlockTags.DIAMOND_ORES)
-                || st.is(BlockTags.EMERALD_ORES)
-                || st.is(Blocks.ANCIENT_DEBRIS);
+        if (st.is(Blocks.ANCIENT_DEBRIS)) return true;
+        String path = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
+        return path.contains("_ore");
     }
 
     private static BlockPos findNearestMineTarget(Minecraft client, LocalPlayer player, BlockPos origin, int r) {
