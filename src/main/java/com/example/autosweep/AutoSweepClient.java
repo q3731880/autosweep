@@ -91,39 +91,15 @@ public class AutoSweepClient implements ClientModInitializer {
         InputConstants.Key keyR = InputConstants.getKey("key.keyboard.r");
 
         toggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.autosweep.toggle",
-                keyG.getType(),
-                keyG.getValue(),
-                KeyMapping.Category.GAMEPLAY
-        ));
-
+                "key.autosweep.toggle", keyG.getType(), keyG.getValue(), KeyMapping.Category.GAMEPLAY));
         settingsKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.autosweep.settings",
-                keyO.getType(),
-                keyO.getValue(),
-                KeyMapping.Category.GAMEPLAY
-        ));
-
+                "key.autosweep.settings", keyO.getType(), keyO.getValue(), KeyMapping.Category.GAMEPLAY));
         pos1Key = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.autosweep.pos1",
-                keyV.getType(),
-                keyV.getValue(),
-                KeyMapping.Category.GAMEPLAY
-        ));
-
+                "key.autosweep.pos1", keyV.getType(), keyV.getValue(), KeyMapping.Category.GAMEPLAY));
         pos2Key = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.autosweep.pos2",
-                keyB.getType(),
-                keyB.getValue(),
-                KeyMapping.Category.GAMEPLAY
-        ));
-
+                "key.autosweep.pos2", keyB.getType(), keyB.getValue(), KeyMapping.Category.GAMEPLAY));
         resetKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.autosweep.reset",
-                keyR.getType(),
-                keyR.getValue(),
-                KeyMapping.Category.GAMEPLAY
-        ));
+                "key.autosweep.reset", keyR.getType(), keyR.getValue(), KeyMapping.Category.GAMEPLAY));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             if (client.player != null) {
@@ -131,7 +107,7 @@ public class AutoSweepClient implements ClientModInitializer {
                         ? "§a已载入选区 (" + Config.x1 + "," + Config.z1 + ")→(" + Config.x2 + "," + Config.z2 + ")"
                         : "§e未设置选区，按 V 设角点1、B 设角点2";
                 client.player.sendSystemMessage(Component.literal(
-                        "§a[AutoSweep] v" + modVersion() + " 加载成功！按键: G开关 / O设置 / V角点1 / B角点2 / R重置；" + sel
+                        "§a[AutoSweep] v" + modVersion() + " 加载成功！G开关 / O设置 / V角点1 / B角点2 / R重置；" + sel
                 ));
             }
         });
@@ -180,8 +156,7 @@ public class AutoSweepClient implements ClientModInitializer {
                                     context.getSource().sendFeedback(Component.literal(
                                             Config.hasSelection()
                                                     ? "§a选区: (" + Config.x1 + "," + Config.y1 + "," + Config.z1 + ") → (" + Config.x2 + "," + Config.y2 + "," + Config.z2 + ")"
-                                                    : "§c还没有选区，按 V 设角点1 / B 设角点2"
-                                    ));
+                                                    : "§c还没有选区，按 V 设角点1 / B 设角点2"));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("reset").executes(context -> {
@@ -209,8 +184,7 @@ public class AutoSweepClient implements ClientModInitializer {
                     while (toggleKey.consumeClick()) {
                         toggleEnabled(client);
                         player.sendSystemMessage(Component.literal(
-                                "§a[AutoSweep] 扫田 -> " + (Config.enabled ? "§a开启" : "§c关闭")
-                        ));
+                                "§a[AutoSweep] 扫田 -> " + (Config.enabled ? "§a开启" : "§c关闭")));
                     }
                 }
                 if (settingsKey != null) {
@@ -245,12 +219,10 @@ public class AutoSweepClient implements ClientModInitializer {
             if (Config.highlightDrops) {
                 AABB area = player.getBoundingBox().inflate(14, 6, 14);
                 List<ItemEntity> items = client.level.getEntitiesOfClass(
-                        ItemEntity.class,
-                        area,
+                        ItemEntity.class, area,
                         item -> item.isAlive()
                                 && !item.getItem().isEmpty()
-                                && (!Config.onlyNetherWart || item.getItem().is(Items.NETHER_WART))
-                );
+                                && (!Config.onlyNetherWart || item.getItem().is(Items.NETHER_WART)));
                 for (ItemEntity item : items) {
                     item.setGlowingTag(true);
                     double d = Math.sqrt(item.distanceToSqr(player));
@@ -304,26 +276,32 @@ public class AutoSweepClient implements ClientModInitializer {
                 stopMoving(client);
                 if (messageCooldown <= 0) {
                     player.sendSystemMessage(Component.literal(
-                            "§c[AutoSweep] 还没选区：站田角按 V 设角点1、B 设角点2"
-                    ));
+                            "§c[AutoSweep] 还没选区：站田角按 V 设角点1、B 设角点2"));
                     messageCooldown = 100;
                 }
                 return;
             }
 
-            BlockPos basePos = findLayerInSelection(client, player);
-            if (basePos == null) {
+            if (isInClimbable(client, player)) {
+                stopMoving(client);
+                pauseTicks = 5;
+                return;
+            }
+            if (isClimbableAhead(client, player) && avoidTicks <= 0) {
+                avoidTicks = 18;
+                avoidSign = -avoidSign;
+            }
+
+            int layerY = resolveLayerY(client, player.blockPosition());
+            if (!selectionHasLayer(client, layerY)) {
                 stopMoving(client);
                 if (messageCooldown <= 0) {
                     player.sendSystemMessage(Component.literal(
-                            "§c[AutoSweep] 选区内没找到灵魂沙/地狱疣，按 V/B 重新设置两角"
-                    ));
+                            "§c[AutoSweep] 选区内当前层没找到灵魂沙/地狱疣，按 V/B 重新设置两角"));
                     messageCooldown = 100;
                 }
                 return;
             }
-
-            int layerY = basePos.getY();
 
             if (plan == null || plan.layerY != layerY) {
                 plan = buildPlan(client, player, layerY);
@@ -358,8 +336,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 }
                 if (messageCooldown <= 0) {
                     player.sendSystemMessage(Component.literal(
-                            "§a[AutoSweep] 目标: " + currentTarget.getX() + "," + currentTarget.getY() + "," + currentTarget.getZ()
-                    ));
+                            "§a[AutoSweep] 目标: " + currentTarget.getX() + "," + currentTarget.getY() + "," + currentTarget.getZ()));
                     messageCooldown = 40;
                 }
             }
@@ -420,80 +397,73 @@ public class AutoSweepClient implements ClientModInitializer {
 
     private static void setPos1(Minecraft client) {
         if (client.player == null || client.level == null) return;
-        BlockPos p = findNearestFarmSite(client, client.player);
+        BlockPos p = client.player.blockPosition();
+        int layerY = resolveLayerY(client, p);
         Config.x1 = p.getX();
-        Config.y1 = p.getY();
+        Config.y1 = layerY;
         Config.z1 = p.getZ();
         Config.manualSelection = true;
         Config.save();
         plan = null;
         currentTarget = null;
         client.player.sendSystemMessage(Component.literal(
-                "§a[AutoSweep] 角点1已设: " + p.getX() + "," + p.getY() + "," + p.getZ()
-        ));
+                "§a[AutoSweep] 角点1: " + Config.x1 + "," + Config.y1 + "," + Config.z1));
     }
 
     private static void setPos2(Minecraft client) {
         if (client.player == null || client.level == null) return;
-        BlockPos p = findNearestFarmSite(client, client.player);
+        BlockPos p = client.player.blockPosition();
+        int layerY = resolveLayerY(client, p);
         Config.x2 = p.getX();
-        Config.y2 = p.getY();
+        Config.y2 = layerY;
         Config.z2 = p.getZ();
         Config.manualSelection = true;
         Config.save();
         plan = null;
         currentTarget = null;
         client.player.sendSystemMessage(Component.literal(
-                "§a[AutoSweep] 角点2已设: " + p.getX() + "," + p.getY() + "," + p.getZ()
-        ));
+                "§a[AutoSweep] 角点2: " + Config.x2 + "," + Config.y2 + "," + Config.z2));
     }
 
-    private static BlockPos findNearestFarmSite(Minecraft client, LocalPlayer player) {
-        BlockPos p = player.blockPosition();
-        for (int dy = 0; dy >= -5; dy--) {
-            BlockPos c = p.offset(0, dy, 0);
-            BlockState st = client.level.getBlockState(c);
-            if (st.is(Blocks.SOUL_SAND)) return c;
-            if (st.is(Blocks.NETHER_WART)) {
-                BlockPos b = c.below();
-                if (client.level.getBlockState(b).is(Blocks.SOUL_SAND)) return b;
-            }
-        }
-        return p.below();
+    private static int resolveLayerY(Minecraft client, BlockPos p) {
+        if (client.level == null) return p.getY() - 1;
+        BlockState feet = client.level.getBlockState(p);
+        if (feet.is(Blocks.SOUL_SAND)) return p.getY();
+        if (feet.is(Blocks.NETHER_WART)) return p.getY() - 1;
+        BlockState below = client.level.getBlockState(p.below());
+        if (below.is(Blocks.SOUL_SAND)) return p.getY() - 1;
+        if (below.is(Blocks.NETHER_WART)) return p.getY() - 2;
+        return p.getY() - 1;
     }
 
-    private static BlockPos findLayerInSelection(Minecraft client, LocalPlayer player) {
+    private static boolean selectionHasLayer(Minecraft client, int layerY) {
         int minX = Math.min(Config.x1, Config.x2);
         int maxX = Math.max(Config.x1, Config.x2);
         int minZ = Math.min(Config.z1, Config.z2);
         int maxZ = Math.max(Config.z1, Config.z2);
-        int minY = Math.min(Config.y1, Config.y2);
-        int maxY = Math.max(Config.y1, Config.y2);
-        int playerY = player.blockPosition().getY();
-
-        BlockPos best = null;
-        int bestDist = Integer.MAX_VALUE;
-        for (int y = minY; y <= maxY; y++) {
-            for (int x = minX; x <= maxX; x++) {
-                for (int z = minZ; z <= maxZ; z++) {
-                    BlockPos pos = new BlockPos(x, y, z);
-                    BlockState st = client.level.getBlockState(pos);
-                    BlockPos site = null;
-                    if (st.is(Blocks.SOUL_SAND)) {
-                        site = pos;
-                    } else if (st.is(Blocks.NETHER_WART) && client.level.getBlockState(pos.below()).is(Blocks.SOUL_SAND)) {
-                        site = pos.below();
-                    }
-                    if (site == null) continue;
-                    int d = Math.abs(site.getY() - playerY);
-                    if (d < bestDist) {
-                        bestDist = d;
-                        best = site;
-                    }
-                }
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                BlockState st = client.level.getBlockState(new BlockPos(x, layerY, z));
+                if (st.is(Blocks.SOUL_SAND) || st.is(Blocks.NETHER_WART)) return true;
             }
         }
-        return best;
+        return false;
+    }
+
+    private static boolean isInClimbable(Minecraft client, LocalPlayer player) {
+        BlockPos p = player.blockPosition();
+        return isClimbableBlock(client.level.getBlockState(p))
+                || isClimbableBlock(client.level.getBlockState(p.above()));
+    }
+
+    private static boolean isClimbableAhead(Minecraft client, LocalPlayer player) {
+        BlockPos ahead = player.blockPosition().relative(player.getDirection());
+        return isClimbableBlock(client.level.getBlockState(ahead))
+                || isClimbableBlock(client.level.getBlockState(ahead.above()));
+    }
+
+    private static boolean isClimbableBlock(BlockState st) {
+        return st.is(Blocks.LADDER) || st.is(Blocks.VINE) || st.is(Blocks.SCAFFOLDING);
     }
 
     private static void toggleEnabled(Minecraft client) {
