@@ -111,8 +111,10 @@ public class AutoSweepClient implements ClientModInitializer {
                                 })
                                 .then(ClientCommands.literal("on").executes(context -> {
                                     Config.enabled = true;
+                                    pauseTicks = 0;
                                     Config.save();
                                     plan = null;
+                                    currentTarget = null;
                                     context.getSource().sendFeedback(Component.literal("AutoSweep 开启"));
                                     return 1;
                                 }))
@@ -134,6 +136,7 @@ public class AutoSweepClient implements ClientModInitializer {
                                     Config.manualSelection = true;
                                     Config.save();
                                     plan = null;
+                                    currentTarget = null;
                                     context.getSource().sendFeedback(Component.literal("§a角点1: " + p.getX() + ", " + p.getY() + ", " + p.getZ()));
                                     return 1;
                                 }))
@@ -147,7 +150,17 @@ public class AutoSweepClient implements ClientModInitializer {
                                     Config.manualSelection = true;
                                     Config.save();
                                     plan = null;
+                                    currentTarget = null;
                                     context.getSource().sendFeedback(Component.literal("§a角点2: " + p.getX() + ", " + p.getY() + ", " + p.getZ()));
+                                    return 1;
+                                }))
+                                .then(ClientCommands.literal("clear").executes(context -> {
+                                    Config.manualSelection = false;
+                                    Config.x1 = Config.x2 = Config.y1 = Config.y2 = Config.z1 = Config.z2 = 0;
+                                    Config.save();
+                                    plan = null;
+                                    currentTarget = null;
+                                    context.getSource().sendFeedback(Component.literal("§a已清除旧选区坐标，改用自动识别脚下灵魂沙"));
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("reset").executes(context -> {
@@ -224,7 +237,7 @@ public class AutoSweepClient implements ClientModInitializer {
                     || (!autoDriving && client.options.keyUp.isDown());
 
             if (manualInput) {
-                pauseTicks = 15;
+                pauseTicks = 10;
                 stopMoving(client);
                 return;
             }
@@ -249,9 +262,18 @@ public class AutoSweepClient implements ClientModInitializer {
             BlockState belowState = client.level.getBlockState(below);
             if (!belowState.is(Blocks.SOUL_SAND) && !belowState.is(Blocks.NETHER_WART)) {
                 stopMoving(client);
+                if (messageCooldown <= 0) {
+                    player.sendSystemMessage(Component.literal(
+                            "§c[AutoSweep] 脚下不是灵魂沙/地狱疣: below="
+                                    + below.getX() + "," + below.getY() + "," + below.getZ()
+                                    + " block=" + belowState.getBlock()
+                    ));
+                    messageCooldown = 100;
+                }
                 return;
             }
-            int layerY = below.getY();
+
+            int layerY = belowState.is(Blocks.NETHER_WART) ? below.getY() - 1 : below.getY();
 
             if (plan == null || plan.layerY != layerY) {
                 plan = buildPlan(client, player, layerY);
@@ -261,7 +283,14 @@ public class AutoSweepClient implements ClientModInitializer {
                 if (plan == null || plan.rows.isEmpty()) {
                     stopMoving(client);
                     if (messageCooldown <= 0) {
-                        player.sendSystemMessage(Component.literal("§c[AutoSweep] 当前层没找到灵魂沙/地狱疣。"));
+                        player.sendSystemMessage(Component.literal(
+                                "§c[AutoSweep] 没找到灵魂沙/地狱疣。below="
+                                        + below.getX() + "," + below.getY() + "," + below.getZ()
+                                        + " block=" + belowState.getBlock()
+                                        + " sel=" + Config.hasSelection()
+                                        + " x1=" + Config.x1 + ",z1=" + Config.z1
+                                        + " x2=" + Config.x2 + ",z2=" + Config.z2
+                        ));
                         messageCooldown = 100;
                     }
                     return;
@@ -346,6 +375,7 @@ public class AutoSweepClient implements ClientModInitializer {
             pausedByFull = false;
             resetSweep(client);
         } else {
+            pauseTicks = 0;
             plan = null;
             currentTarget = null;
         }
@@ -357,6 +387,7 @@ public class AutoSweepClient implements ClientModInitializer {
         currentTarget = null;
         blockedTicks = 0;
         avoidTicks = 0;
+        pauseTicks = 0;
         stopMoving(client);
     }
 
@@ -377,8 +408,29 @@ public class AutoSweepClient implements ClientModInitializer {
             maxX = Math.max(Config.x1, Config.x2);
             minZ = Math.min(Config.z1, Config.z2);
             maxZ = Math.max(Config.z1, Config.z2);
+
+            boolean any = false;
+            for (int x = minX; x <= maxX && !any; x++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    BlockState s = client.level.getBlockState(new BlockPos(x, layerY, z));
+                    if (s.is(Blocks.SOUL_SAND) || s.is(Blocks.NETHER_WART)) {
+                        any = true;
+                        break;
+                    }
+                }
+            }
+            if (!any) {
+                BlockPos startPos = new BlockPos(player.blockPosition().getX(), layerY, player.blockPosition().getZ());
+                int[] bounds = autoDetectBounds(client, startPos);
+                if (bounds == null) return null;
+                minX = bounds[0];
+                maxX = bounds[1];
+                minZ = bounds[2];
+                maxZ = bounds[3];
+            }
         } else {
-            int[] bounds = autoDetectBounds(client, player.blockPosition().below());
+            BlockPos startPos = new BlockPos(player.blockPosition().getX(), layerY, player.blockPosition().getZ());
+            int[] bounds = autoDetectBounds(client, startPos);
             if (bounds == null) return null;
             minX = bounds[0];
             maxX = bounds[1];
@@ -470,9 +522,18 @@ public class AutoSweepClient implements ClientModInitializer {
     }
 
     private static BlockPos pickInRow(Row row, LocalPlayer player) {
+        BlockPos best = findAheadInRow(row, player, plan.dir);
+        if (best == null) {
+            plan.dir = -plan.dir;
+            best = findAheadInRow(row, player, plan.dir);
+        }
+        return best;
+    }
+
+    private static BlockPos findAheadInRow(Row row, LocalPlayer player, int dir) {
         if (plan.axis == 0) {
             BlockPos best = null;
-            if (plan.dir > 0) {
+            if (dir > 0) {
                 for (BlockPos s : row.sites) {
                     if (plan.visited.contains(s)) continue;
                     if (s.getX() + 0.5 >= player.getX() - 0.4) {
@@ -487,14 +548,10 @@ public class AutoSweepClient implements ClientModInitializer {
                     }
                 }
             }
-            if (best != null) return best;
-            for (BlockPos s : row.sites) {
-                if (!plan.visited.contains(s)) return s;
-            }
-            return null;
+            return best;
         } else {
             BlockPos best = null;
-            if (plan.dir > 0) {
+            if (dir > 0) {
                 for (BlockPos s : row.sites) {
                     if (plan.visited.contains(s)) continue;
                     if (s.getZ() + 0.5 >= player.getZ() - 0.4) {
@@ -509,11 +566,7 @@ public class AutoSweepClient implements ClientModInitializer {
                     }
                 }
             }
-            if (best != null) return best;
-            for (BlockPos s : row.sites) {
-                if (!plan.visited.contains(s)) return s;
-            }
-            return null;
+            return best;
         }
     }
 
@@ -525,7 +578,7 @@ public class AutoSweepClient implements ClientModInitializer {
         seen.add(start.immutable());
         int minX = start.getX(), maxX = start.getX(), minZ = start.getZ(), maxZ = start.getZ();
         int count = 0;
-        int limit = 2500;
+        int limit = 3000;
 
         while (!queue.isEmpty() && count < limit) {
             BlockPos cur = queue.poll();
@@ -568,7 +621,7 @@ public class AutoSweepClient implements ClientModInitializer {
         public static boolean onlyNetherWart = true;
 
         public static boolean hasSelection() {
-            return manualSelection && (x1 != 0 || z1 != 0 || x2 != 0 || z2 != 0);
+            return manualSelection;
         }
 
         private static Path path() {
@@ -659,11 +712,14 @@ public class AutoSweepClient implements ClientModInitializer {
             ).bounds(cx - 110, y + 48, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
-                    Component.literal("重置本层进度"),
+                    Component.literal("清除旧选区并重置"),
                     b -> {
+                        Config.manualSelection = false;
+                        Config.x1 = Config.x2 = Config.y1 = Config.y2 = Config.z1 = Config.z2 = 0;
+                        Config.save();
                         plan = null;
                         currentTarget = null;
-                        b.setMessage(Component.literal("§a已重置本层进度"));
+                        b.setMessage(Component.literal("§a已清除旧选区，将自动识别脚下灵魂沙"));
                     }
             ).bounds(cx - 110, y + 84, 220, 20).build());
 
