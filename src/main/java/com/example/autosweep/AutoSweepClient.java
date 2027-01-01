@@ -418,9 +418,9 @@ public class AutoSweepClient implements ClientModInitializer {
     }
 
     private static SweepPlan buildPlan(Minecraft client, LocalPlayer player, BlockPos basePos, int layerY) {
-        int minX, maxX, minZ, maxZ;
-
+        int minX = 0, maxX = 0, minZ = 0, maxZ = 0;
         boolean useManual = false;
+
         if (Config.hasSelection()) {
             minX = Math.min(Config.x1, Config.x2);
             maxX = Math.max(Config.x1, Config.x2);
