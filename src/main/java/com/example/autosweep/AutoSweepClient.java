@@ -65,19 +65,24 @@ public class AutoSweepClient implements ClientModInitializer {
 
     private static class SweepPlan {
         int layerY;
-        int axis;
-        int minX, maxX, minZ, maxZ;
-        final List<Row> rows = new ArrayList<>();
-        int rowIndex = 0;
+        int axis; // 0: 沿X走，按Z分行；1: 沿Z走，按X分行
         int dir = 1;
+        int rowIndex = 0;
         boolean finished = false;
+        int x1, y1, z1, x2, y2, z2;
+        final List<Row> rows = new ArrayList<>();
         final Set<BlockPos> visited = new HashSet<>();
+
+        boolean matchesSelection() {
+            return x1 == Config.x1 && y1 == Config.y1 && z1 == Config.z1
+                    && x2 == Config.x2 && y2 == Config.y2 && z2 == Config.z2;
+        }
     }
 
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autosweep")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("2.0.0");
+                .orElse("2.1.0");
     }
 
     @Override
@@ -303,7 +308,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 return;
             }
 
-            if (plan == null || plan.layerY != layerY) {
+            if (plan == null || plan.layerY != layerY || !plan.matchesSelection()) {
                 plan = buildPlan(client, player, layerY);
                 currentTarget = null;
                 blockedTicks = 0;
@@ -328,7 +333,7 @@ public class AutoSweepClient implements ClientModInitializer {
             }
 
             if (currentTarget == null) {
-                currentTarget = pickNextTarget(player);
+                currentTarget = pickStrictNextTarget(player);
                 if (currentTarget == null) {
                     plan.finished = true;
                     stopMoving(client);
@@ -336,8 +341,9 @@ public class AutoSweepClient implements ClientModInitializer {
                 }
                 if (messageCooldown <= 0) {
                     player.sendSystemMessage(Component.literal(
-                            "§a[AutoSweep] 目标: " + currentTarget.getX() + "," + currentTarget.getY() + "," + currentTarget.getZ()));
-                    messageCooldown = 40;
+                            "§a[AutoSweep] 第" + (plan.rowIndex + 1) + "排 目标: "
+                                    + currentTarget.getX() + "," + currentTarget.getY() + "," + currentTarget.getZ()));
+                    messageCooldown = 30;
                 }
             }
 
@@ -347,7 +353,12 @@ public class AutoSweepClient implements ClientModInitializer {
             double horizSq = dx * dx + dz * dz;
             double targetFeetY = currentTarget.getY() + 1.0;
 
-            if (horizSq <= 0.95 * 0.95 && Math.abs(targetFeetY - player.getY()) <= 1.5) {
+            // 高级判定1：走到附近即算扫过
+            boolean near = horizSq <= 1.45 * 1.45 && Math.abs(targetFeetY - player.getY()) <= 2.0;
+            // 高级判定2：已经越过该格也算扫过，绝不回头
+            boolean passed = isPassedTarget(player, currentTarget);
+
+            if (near || passed) {
                 plan.visited.add(currentTarget);
                 currentTarget = null;
                 blockedTicks = 0;
@@ -393,6 +404,66 @@ public class AutoSweepClient implements ClientModInitializer {
             client.options.keyJump.setDown(false);
             autoDriving = true;
         });
+    }
+
+    private static boolean isPassedTarget(LocalPlayer player, BlockPos target) {
+        if (plan == null) return false;
+        double pCoord = (plan.axis == 0) ? player.getX() : player.getZ();
+        double tCoord = (plan.axis == 0) ? target.getX() + 0.5 : target.getZ() + 0.5;
+        double diff = (pCoord - tCoord) * plan.dir;
+        return diff > 1.6;
+    }
+
+    private static BlockPos pickStrictNextTarget(LocalPlayer player) {
+        if (plan == null) return null;
+
+        while (plan.rowIndex < plan.rows.size()) {
+            Row row = plan.rows.get(plan.rowIndex);
+
+            // 把当前排里已经走过/身后的点直接标记为已访问，防止回头
+            for (BlockPos s : row.sites) {
+                if (plan.visited.contains(s)) continue;
+                if (isBehindInRow(player, s)) {
+                    plan.visited.add(s);
+                }
+            }
+
+            BlockPos nextInRow = null;
+            if (plan.dir > 0) {
+                // 找当前排里还没访问且最小的坐标
+                for (BlockPos s : row.sites) {
+                    if (plan.visited.contains(s)) continue;
+                    nextInRow = s;
+                    break;
+                }
+            } else {
+                // 反向，找当前排里还没访问且最大的坐标
+                for (int i = row.sites.size() - 1; i >= 0; i--) {
+                    BlockPos s = row.sites.get(i);
+                    if (plan.visited.contains(s)) continue;
+                    nextInRow = s;
+                    break;
+                }
+            }
+
+            if (nextInRow != null) {
+                return nextInRow;
+            }
+
+            // 当前排扫完，严格进入下一排并掉头
+            plan.rowIndex++;
+            plan.dir = -plan.dir;
+        }
+
+        plan.finished = true;
+        return null;
+    }
+
+    private static boolean isBehindInRow(LocalPlayer player, BlockPos s) {
+        if (plan == null) return false;
+        double pCoord = (plan.axis == 0) ? player.getX() : player.getZ();
+        double sCoord = (plan.axis == 0) ? s.getX() + 0.5 : s.getZ() + 0.5;
+        return (pCoord - sCoord) * plan.dir > 1.35;
     }
 
     private static void setPos1(Minecraft client) {
@@ -510,10 +581,8 @@ public class AutoSweepClient implements ClientModInitializer {
         SweepPlan p = new SweepPlan();
         p.layerY = layerY;
         p.axis = alongX ? 0 : 1;
-        p.minX = minX;
-        p.maxX = maxX;
-        p.minZ = minZ;
-        p.maxZ = maxZ;
+        p.x1 = Config.x1; p.y1 = Config.y1; p.z1 = Config.z1;
+        p.x2 = Config.x2; p.y2 = Config.y2; p.z2 = Config.z2;
 
         Map<Integer, Row> rowMap = new HashMap<>();
         for (int x = minX; x <= maxX; x++) {
@@ -561,70 +630,6 @@ public class AutoSweepClient implements ClientModInitializer {
             p.dir = toMin <= toMax ? 1 : -1;
         }
         return p;
-    }
-
-    private static BlockPos pickNextTarget(LocalPlayer player) {
-        if (plan == null) return null;
-        while (plan.rowIndex < plan.rows.size()) {
-            Row row = plan.rows.get(plan.rowIndex);
-            BlockPos candidate = pickInRow(row, player);
-            if (candidate != null) return candidate;
-
-            plan.rowIndex++;
-            if (plan.rowIndex >= plan.rows.size()) {
-                plan.finished = true;
-                return null;
-            }
-            plan.dir = -plan.dir;
-        }
-        plan.finished = true;
-        return null;
-    }
-
-    private static BlockPos pickInRow(Row row, LocalPlayer player) {
-        BlockPos best = findAheadInRow(row, player, plan.dir);
-        if (best != null) return best;
-        return findAheadInRow(row, player, -plan.dir);
-    }
-
-    private static BlockPos findAheadInRow(Row row, LocalPlayer player, int dir) {
-        if (plan.axis == 0) {
-            BlockPos best = null;
-            if (dir > 0) {
-                for (BlockPos s : row.sites) {
-                    if (plan.visited.contains(s)) continue;
-                    if (s.getX() + 0.5 >= player.getX() - 0.4) {
-                        if (best == null || s.getX() < best.getX()) best = s;
-                    }
-                }
-            } else {
-                for (BlockPos s : row.sites) {
-                    if (plan.visited.contains(s)) continue;
-                    if (s.getX() + 0.5 <= player.getX() + 0.4) {
-                        if (best == null || s.getX() > best.getX()) best = s;
-                    }
-                }
-            }
-            return best;
-        } else {
-            BlockPos best = null;
-            if (dir > 0) {
-                for (BlockPos s : row.sites) {
-                    if (plan.visited.contains(s)) continue;
-                    if (s.getZ() + 0.5 >= player.getZ() - 0.4) {
-                        if (best == null || s.getZ() < best.getZ()) best = s;
-                    }
-                }
-            } else {
-                for (BlockPos s : row.sites) {
-                    if (plan.visited.contains(s)) continue;
-                    if (s.getZ() + 0.5 <= player.getZ() + 0.4) {
-                        if (best == null || s.getZ() > best.getZ()) best = s;
-                    }
-                }
-            }
-            return best;
-        }
     }
 
     private static boolean hasSpace(LocalPlayer player) {
