@@ -45,6 +45,9 @@ public class AutoSweepClient implements ClientModInitializer {
 
     private static KeyMapping toggleKey;
     private static KeyMapping settingsKey;
+    private static KeyMapping pos1Key;
+    private static KeyMapping pos2Key;
+    private static KeyMapping resetKey;
 
     private static SweepPlan plan = null;
     private static BlockPos currentTarget = null;
@@ -71,12 +74,21 @@ public class AutoSweepClient implements ClientModInitializer {
         final Set<BlockPos> visited = new HashSet<>();
     }
 
+    private static String modVersion() {
+        return FabricLoader.getInstance().getModContainer("autosweep")
+                .map(m -> m.getMetadata().getVersion().getFriendlyString())
+                .orElse("2.0.0");
+    }
+
     @Override
     public void onInitializeClient() {
         Config.load();
 
         InputConstants.Key keyG = InputConstants.getKey("key.keyboard.g");
         InputConstants.Key keyO = InputConstants.getKey("key.keyboard.o");
+        InputConstants.Key keyV = InputConstants.getKey("key.keyboard.v");
+        InputConstants.Key keyB = InputConstants.getKey("key.keyboard.b");
+        InputConstants.Key keyR = InputConstants.getKey("key.keyboard.r");
 
         toggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.autosweep.toggle",
@@ -92,13 +104,34 @@ public class AutoSweepClient implements ClientModInitializer {
                 KeyMapping.Category.GAMEPLAY
         ));
 
+        pos1Key = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.autosweep.pos1",
+                keyV.getType(),
+                keyV.getValue(),
+                KeyMapping.Category.GAMEPLAY
+        ));
+
+        pos2Key = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.autosweep.pos2",
+                keyB.getType(),
+                keyB.getValue(),
+                KeyMapping.Category.GAMEPLAY
+        ));
+
+        resetKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.autosweep.reset",
+                keyR.getType(),
+                keyR.getValue(),
+                KeyMapping.Category.GAMEPLAY
+        ));
+
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             if (client.player != null) {
                 String sel = Config.hasSelection()
-                        ? "§a选区已保存 (" + Config.x1 + "," + Config.z1 + ")→(" + Config.x2 + "," + Config.z2 + ")"
-                        : "§e还没设置选区，站在田两角输入 /autosweep pos1 和 /autosweep pos2";
+                        ? "§a已载入选区 (" + Config.x1 + "," + Config.z1 + ")→(" + Config.x2 + "," + Config.z2 + ")"
+                        : "§e未设置选区，按 V 设角点1、B 设角点2";
                 client.player.sendSystemMessage(Component.literal(
-                        "§a[AutoSweep] 1.9 已加载！" + sel
+                        "§a[AutoSweep] v" + modVersion() + " 加载成功！按键: G开关 / O设置 / V角点1 / B角点2 / R重置；" + sel
                 ));
             }
         });
@@ -129,35 +162,11 @@ public class AutoSweepClient implements ClientModInitializer {
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("pos1").executes(context -> {
-                                    Minecraft client = Minecraft.getInstance();
-                                    if (client.player == null) return 0;
-                                    BlockPos p = findNearestFarmSite(client, client.player);
-                                    Config.x1 = p.getX();
-                                    Config.y1 = p.getY();
-                                    Config.z1 = p.getZ();
-                                    Config.manualSelection = true;
-                                    Config.save();
-                                    plan = null;
-                                    currentTarget = null;
-                                    context.getSource().sendFeedback(Component.literal(
-                                            "§a角点1(灵魂沙): " + p.getX() + ", " + p.getY() + ", " + p.getZ()
-                                    ));
+                                    setPos1(Minecraft.getInstance());
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("pos2").executes(context -> {
-                                    Minecraft client = Minecraft.getInstance();
-                                    if (client.player == null) return 0;
-                                    BlockPos p = findNearestFarmSite(client, client.player);
-                                    Config.x2 = p.getX();
-                                    Config.y2 = p.getY();
-                                    Config.z2 = p.getZ();
-                                    Config.manualSelection = true;
-                                    Config.save();
-                                    plan = null;
-                                    currentTarget = null;
-                                    context.getSource().sendFeedback(Component.literal(
-                                            "§a角点2(灵魂沙): " + p.getX() + ", " + p.getY() + ", " + p.getZ()
-                                    ));
+                                    setPos2(Minecraft.getInstance());
                                     return 1;
                                 }))
                                 .then(ClientCommands.literal("clear").executes(context -> {
@@ -171,7 +180,7 @@ public class AutoSweepClient implements ClientModInitializer {
                                     context.getSource().sendFeedback(Component.literal(
                                             Config.hasSelection()
                                                     ? "§a选区: (" + Config.x1 + "," + Config.y1 + "," + Config.z1 + ") → (" + Config.x2 + "," + Config.y2 + "," + Config.z2 + ")"
-                                                    : "§c还没有选区，用 /autosweep pos1 /autosweep pos2 设置"
+                                                    : "§c还没有选区，按 V 设角点1 / B 设角点2"
                                     ));
                                     return 1;
                                 }))
@@ -195,18 +204,36 @@ public class AutoSweepClient implements ClientModInitializer {
 
             if (messageCooldown > 0) messageCooldown--;
 
-            if (toggleKey != null) {
-                while (toggleKey.consumeClick()) {
-                    toggleEnabled(client);
-                    player.sendSystemMessage(Component.literal(
-                            "§a[AutoSweep] 扫田 -> " + (Config.enabled ? "§a开启" : "§c关闭")
-                    ));
+            if (client.gui.screen() == null) {
+                if (toggleKey != null) {
+                    while (toggleKey.consumeClick()) {
+                        toggleEnabled(client);
+                        player.sendSystemMessage(Component.literal(
+                                "§a[AutoSweep] 扫田 -> " + (Config.enabled ? "§a开启" : "§c关闭")
+                        ));
+                    }
                 }
-            }
-
-            if (settingsKey != null) {
-                while (settingsKey.consumeClick()) {
-                    client.gui.setScreen(new ConfigScreen());
+                if (settingsKey != null) {
+                    while (settingsKey.consumeClick()) {
+                        client.gui.setScreen(new ConfigScreen());
+                    }
+                }
+                if (pos1Key != null) {
+                    while (pos1Key.consumeClick()) {
+                        setPos1(client);
+                    }
+                }
+                if (pos2Key != null) {
+                    while (pos2Key.consumeClick()) {
+                        setPos2(client);
+                    }
+                }
+                if (resetKey != null) {
+                    while (resetKey.consumeClick()) {
+                        plan = null;
+                        currentTarget = null;
+                        player.sendSystemMessage(Component.literal("§a[AutoSweep] 已重置本层扫田进度"));
+                    }
                 }
             }
 
@@ -226,6 +253,9 @@ public class AutoSweepClient implements ClientModInitializer {
                 );
                 for (ItemEntity item : items) {
                     item.setGlowingTag(true);
+                    double d = Math.sqrt(item.distanceToSqr(player));
+                    item.setCustomName(Component.literal("§e地狱疣 §7" + String.format("%.1f", d) + "m"));
+                    item.setCustomNameVisible(true);
                 }
             }
 
@@ -274,7 +304,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 stopMoving(client);
                 if (messageCooldown <= 0) {
                     player.sendSystemMessage(Component.literal(
-                            "§c[AutoSweep] 还没选区：站在田两个角，分别输入 /autosweep pos1 和 /autosweep pos2"
+                            "§c[AutoSweep] 还没选区：站田角按 V 设角点1、B 设角点2"
                     ));
                     messageCooldown = 100;
                 }
@@ -286,7 +316,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 stopMoving(client);
                 if (messageCooldown <= 0) {
                     player.sendSystemMessage(Component.literal(
-                            "§c[AutoSweep] 选区内没找到灵魂沙/地狱疣，用 /autosweep pos1 /autosweep pos2 重新设置"
+                            "§c[AutoSweep] 选区内没找到灵魂沙/地狱疣，按 V/B 重新设置两角"
                     ));
                     messageCooldown = 100;
                 }
@@ -388,6 +418,36 @@ public class AutoSweepClient implements ClientModInitializer {
         });
     }
 
+    private static void setPos1(Minecraft client) {
+        if (client.player == null || client.level == null) return;
+        BlockPos p = findNearestFarmSite(client, client.player);
+        Config.x1 = p.getX();
+        Config.y1 = p.getY();
+        Config.z1 = p.getZ();
+        Config.manualSelection = true;
+        Config.save();
+        plan = null;
+        currentTarget = null;
+        client.player.sendSystemMessage(Component.literal(
+                "§a[AutoSweep] 角点1已设: " + p.getX() + "," + p.getY() + "," + p.getZ()
+        ));
+    }
+
+    private static void setPos2(Minecraft client) {
+        if (client.player == null || client.level == null) return;
+        BlockPos p = findNearestFarmSite(client, client.player);
+        Config.x2 = p.getX();
+        Config.y2 = p.getY();
+        Config.z2 = p.getZ();
+        Config.manualSelection = true;
+        Config.save();
+        plan = null;
+        currentTarget = null;
+        client.player.sendSystemMessage(Component.literal(
+                "§a[AutoSweep] 角点2已设: " + p.getX() + "," + p.getY() + "," + p.getZ()
+        ));
+    }
+
     private static BlockPos findNearestFarmSite(Minecraft client, LocalPlayer player) {
         BlockPos p = player.blockPosition();
         for (int dy = 0; dy >= -5; dy--) {
@@ -399,7 +459,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 if (client.level.getBlockState(b).is(Blocks.SOUL_SAND)) return b;
             }
         }
-        return p;
+        return p.below();
     }
 
     private static BlockPos findLayerInSelection(Minecraft client, LocalPlayer player) {
@@ -714,6 +774,22 @@ public class AutoSweepClient implements ClientModInitializer {
             ).bounds(cx - 110, y + 48, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
+                    Component.literal("设当前为角点1"),
+                    b -> {
+                        setPos1(Minecraft.getInstance());
+                        b.setMessage(Component.literal("§a角点1已设"));
+                    }
+            ).bounds(cx - 110, y + 84, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("设当前为角点2"),
+                    b -> {
+                        setPos2(Minecraft.getInstance());
+                        b.setMessage(Component.literal("§a角点2已设"));
+                    }
+            ).bounds(cx - 110, y + 108, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
                     Component.literal("清除选区"),
                     b -> {
                         Config.clearSelection();
@@ -721,12 +797,12 @@ public class AutoSweepClient implements ClientModInitializer {
                         currentTarget = null;
                         b.setMessage(Component.literal("§a已清除选区"));
                     }
-            ).bounds(cx - 110, y + 84, 220, 20).build());
+            ).bounds(cx - 110, y + 132, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("完成"),
                     b -> this.onClose()
-            ).bounds(cx - 110, y + 118, 220, 20).build());
+            ).bounds(cx - 110, y + 166, 220, 20).build());
         }
     }
 }
