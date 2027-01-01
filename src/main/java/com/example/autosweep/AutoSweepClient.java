@@ -15,6 +15,8 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.ItemTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
@@ -48,12 +50,18 @@ public class AutoSweepClient implements ClientModInitializer {
     private static KeyMapping pos1Key;
     private static KeyMapping pos2Key;
     private static KeyMapping resetKey;
+    private static KeyMapping mineKey;
 
     private static SweepPlan plan = null;
     private static BlockPos currentTarget = null;
     private static int blockedTicks = 0;
     private static int avoidTicks = 0;
     private static int avoidSign = 1;
+
+    private static Vec3 resumePos = null;
+    private static boolean autoEating = false;
+    private static BlockPos mineTarget = null;
+    private static int mineCooldown = 0;
 
     private static class Row {
         final int rowCoord;
@@ -65,7 +73,7 @@ public class AutoSweepClient implements ClientModInitializer {
 
     private static class SweepPlan {
         int layerY;
-        int axis; // 0: 沿X走，按Z分行；1: 沿Z走，按X分行
+        int axis;
         int dir = 1;
         int rowIndex = 0;
         boolean finished = false;
@@ -82,7 +90,7 @@ public class AutoSweepClient implements ClientModInitializer {
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autosweep")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("2.1.0");
+                .orElse("2.2.0");
     }
 
     @Override
@@ -94,6 +102,7 @@ public class AutoSweepClient implements ClientModInitializer {
         InputConstants.Key keyV = InputConstants.getKey("key.keyboard.v");
         InputConstants.Key keyB = InputConstants.getKey("key.keyboard.b");
         InputConstants.Key keyR = InputConstants.getKey("key.keyboard.r");
+        InputConstants.Key keyM = InputConstants.getKey("key.keyboard.m");
 
         toggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.autosweep.toggle", keyG.getType(), keyG.getValue(), KeyMapping.Category.GAMEPLAY));
@@ -105,15 +114,16 @@ public class AutoSweepClient implements ClientModInitializer {
                 "key.autosweep.pos2", keyB.getType(), keyB.getValue(), KeyMapping.Category.GAMEPLAY));
         resetKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.autosweep.reset", keyR.getType(), keyR.getValue(), KeyMapping.Category.GAMEPLAY));
+        mineKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.autosweep.mine", keyM.getType(), keyM.getValue(), KeyMapping.Category.GAMEPLAY));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             if (client.player != null) {
                 String sel = Config.hasSelection()
-                        ? "§a已载入选区 (" + Config.x1 + "," + Config.z1 + ")→(" + Config.x2 + "," + Config.z2 + ")"
-                        : "§e未设置选区，按 V 设角点1、B 设角点2";
+                        ? "§a选区 (" + Config.x1 + "," + Config.z1 + ")→(" + Config.x2 + "," + Config.z2 + ")"
+                        : "§e未设选区(V角1/B角2)";
                 client.player.sendSystemMessage(Component.literal(
-                        "§a[AutoSweep] v" + modVersion() + " 加载成功！G开关 / O设置 / V角点1 / B角点2 / R重置；" + sel
-                ));
+                        "§a[AutoSweep] v" + modVersion() + " 加载成功！G扫田/O设置/V1/B2/R重置/M挖矿；" + sel));
             }
         });
 
@@ -127,6 +137,7 @@ public class AutoSweepClient implements ClientModInitializer {
                                 })
                                 .then(ClientCommands.literal("on").executes(context -> {
                                     Config.enabled = true;
+                                    Config.forceAlongX = true;
                                     pauseTicks = 0;
                                     Config.save();
                                     plan = null;
@@ -157,16 +168,10 @@ public class AutoSweepClient implements ClientModInitializer {
                                     context.getSource().sendFeedback(Component.literal("§a已清除选区"));
                                     return 1;
                                 }))
-                                .then(ClientCommands.literal("status").executes(context -> {
-                                    context.getSource().sendFeedback(Component.literal(
-                                            Config.hasSelection()
-                                                    ? "§a选区: (" + Config.x1 + "," + Config.y1 + "," + Config.z1 + ") → (" + Config.x2 + "," + Config.y2 + "," + Config.z2 + ")"
-                                                    : "§c还没有选区，按 V 设角点1 / B 设角点2"));
-                                    return 1;
-                                }))
                                 .then(ClientCommands.literal("reset").executes(context -> {
                                     plan = null;
                                     currentTarget = null;
+                                    resumePos = null;
                                     context.getSource().sendFeedback(Component.literal("AutoSweep 已重置扫田进度"));
                                     return 1;
                                 }))
@@ -183,6 +188,7 @@ public class AutoSweepClient implements ClientModInitializer {
             if (player == null || client.level == null) return;
 
             if (messageCooldown > 0) messageCooldown--;
+            if (mineCooldown > 0) mineCooldown--;
 
             if (client.gui.screen() == null) {
                 if (toggleKey != null) {
@@ -198,26 +204,36 @@ public class AutoSweepClient implements ClientModInitializer {
                     }
                 }
                 if (pos1Key != null) {
-                    while (pos1Key.consumeClick()) {
-                        setPos1(client);
-                    }
+                    while (pos1Key.consumeClick()) setPos1(client);
                 }
                 if (pos2Key != null) {
-                    while (pos2Key.consumeClick()) {
-                        setPos2(client);
-                    }
+                    while (pos2Key.consumeClick()) setPos2(client);
                 }
                 if (resetKey != null) {
                     while (resetKey.consumeClick()) {
                         plan = null;
                         currentTarget = null;
+                        resumePos = null;
                         player.sendSystemMessage(Component.literal("§a[AutoSweep] 已重置本层扫田进度"));
+                    }
+                }
+                if (mineKey != null) {
+                    while (mineKey.consumeClick()) {
+                        Config.mineEnabled = !Config.mineEnabled;
+                        if (!Config.mineEnabled) {
+                            mineTarget = null;
+                            client.options.keyAttack.setDown(false);
+                        }
+                        Config.save();
+                        player.sendSystemMessage(Component.literal(
+                                "§a[AutoSweep] 自动挖矿 -> " + (Config.mineEnabled ? "§a开启" : "§c关闭")));
                     }
                 }
             }
 
             if (client.gui.screen() != null || player.isSpectator() || player.isDeadOrDying()) {
                 stopMoving(client);
+                releaseAttack(client);
                 return;
             }
 
@@ -236,9 +252,19 @@ public class AutoSweepClient implements ClientModInitializer {
                 }
             }
 
+            // 自动吃副手食物
+            handleAutoEat(client, player);
+
+            // 自动挖矿模式
+            if (Config.mineEnabled) {
+                handleAutoMine(client, player);
+                return;
+            }
+
             if (!Config.enabled) {
                 pausedByFull = false;
                 stopMoving(client);
+                releaseAttack(client);
                 return;
             }
 
@@ -261,20 +287,38 @@ public class AutoSweepClient implements ClientModInitializer {
                 return;
             }
 
-            if (Config.pauseWhenFull && !hasSpace(player)) {
-                stopMoving(client);
-                if (!pausedByFull) {
-                    pausedByFull = true;
+            // 满包处理：记录断点，暂停；腾空后自动回到断点
+            if (!hasSpace(player)) {
+                if (resumePos == null) {
+                    resumePos = player.position();
                     if (messageCooldown <= 0) {
-                        player.sendSystemMessage(Component.literal("§c[AutoSweep] 背包已满，暂停。腾出空位后继续。"));
+                        player.sendSystemMessage(Component.literal(
+                                "§c[AutoSweep] 背包已满，已记录断点 "
+                                        + String.format("%.1f,%.1f,%.1f", resumePos.x, resumePos.y, resumePos.z)
+                                        + "。放入箱子腾空后自动回到断点继续。"));
                         messageCooldown = 80;
                     }
                 }
+                stopMoving(client);
+                releaseAttack(client);
                 return;
             }
-            if (pausedByFull && hasSpace(player)) {
-                pausedByFull = false;
-                player.sendSystemMessage(Component.literal("§a[AutoSweep] 背包有空位，继续。"));
+
+            if (resumePos != null) {
+                double dSq = player.position().distanceToSqr(resumePos);
+                if (dSq > 2.25) {
+                    faceToward(player, resumePos.x - player.getX(), resumePos.y - player.getY(), resumePos.z - player.getZ());
+                    client.options.keyUp.setDown(true);
+                    client.options.keySprint.setDown(player.getFoodData().getFoodLevel() > 6);
+                    client.options.keyJump.setDown(false);
+                    autoDriving = true;
+                    return;
+                } else {
+                    resumePos = null;
+                    player.sendSystemMessage(Component.literal("§a[AutoSweep] 已回到断点，继续扫田。"));
+                    plan = null;
+                    currentTarget = null;
+                }
             }
 
             if (!Config.hasSelection()) {
@@ -353,9 +397,7 @@ public class AutoSweepClient implements ClientModInitializer {
             double horizSq = dx * dx + dz * dz;
             double targetFeetY = currentTarget.getY() + 1.0;
 
-            // 高级判定1：走到附近即算扫过
             boolean near = horizSq <= 1.45 * 1.45 && Math.abs(targetFeetY - player.getY()) <= 2.0;
-            // 高级判定2：已经越过该格也算扫过，绝不回头
             boolean passed = isPassedTarget(player, currentTarget);
 
             if (near || passed) {
@@ -386,32 +428,151 @@ public class AutoSweepClient implements ClientModInitializer {
                 blockedTicks = Math.max(0, blockedTicks - 1);
             }
 
+            // 平滑转头 + 固定俯仰角，防上下抖动
             float baseYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
             float yawOffset = 0.0F;
             if (avoidTicks > 0) {
                 avoidTicks--;
-                yawOffset = 55.0F * avoidSign;
+                yawOffset = 45.0F * avoidSign;
             }
             float targetYaw = baseYaw + yawOffset;
             float deltaYaw = Mth.wrapDegrees(targetYaw - player.getYRot());
-            player.setYRot(player.getYRot() + Mth.clamp(deltaYaw, -12.0F, 12.0F));
+            player.setYRot(player.getYRot() + Mth.clamp(deltaYaw, -8.0F, 8.0F));
 
-            float targetPitch = horizSq > 4.0 ? 22.0F : 30.0F;
-            player.setXRot(player.getXRot() + Mth.clamp(targetPitch - player.getXRot(), -8.0F, 8.0F));
+            float targetPitch = Config.targetPitch;
+            player.setXRot(player.getXRot() + Mth.clamp(targetPitch - player.getXRot(), -2.0F, 2.0F));
 
             client.options.keyUp.setDown(true);
-            client.options.keySprint.setDown(false);
+            client.options.keySprint.setDown(player.getFoodData().getFoodLevel() > 6);
             client.options.keyJump.setDown(false);
             autoDriving = true;
         });
+    }
+
+    private static void handleAutoEat(Minecraft client, LocalPlayer player) {
+        if (player.getFoodData().getFoodLevel() < 18) {
+            ItemStack off = player.getOffhandItem();
+            if (!off.isEmpty() && off.isEdible()) {
+                client.options.keyUse.setDown(true);
+                autoEating = true;
+                return;
+            }
+        }
+        if (autoEating) {
+            client.options.keyUse.setDown(false);
+            autoEating = false;
+        }
+    }
+
+    private static void handleAutoMine(Minecraft client, LocalPlayer player) {
+        ItemStack main = player.getMainHandItem();
+        if (!main.is(ItemTags.PICKAXES)) {
+            stopMoving(client);
+            releaseAttack(client);
+            if (messageCooldown <= 0) {
+                player.sendSystemMessage(Component.literal("§c[AutoSweep] 自动挖矿需要主手拿镐子。"));
+                messageCooldown = 100;
+            }
+            return;
+        }
+
+        int r = (int) Config.scanRadius;
+        BlockPos origin = player.blockPosition();
+
+        if (mineTarget == null || !isMineTarget(client.level.getBlockState(mineTarget))
+                || mineTarget.distSqr(origin) > (double) r * r) {
+            mineTarget = findNearestMineTarget(client, player, origin, r);
+        }
+
+        if (mineTarget == null) {
+            stopMoving(client);
+            releaseAttack(client);
+            return;
+        }
+
+        Vec3 center = Vec3.atCenterOf(mineTarget);
+        double dx = center.x - player.getX();
+        double dy = center.y - (player.getY() + player.getEyeHeight());
+        double dz = center.z - player.getZ();
+        double horizSq = dx * dx + dz * dz;
+        double dist = Math.sqrt(player.distanceToSqr(center));
+
+        faceToward(player, dx, dy, dz);
+
+        if (dist > 4.2) {
+            setForwardWithSprint(client, player, true);
+            releaseAttack(client);
+        } else {
+            stopMoving(client);
+            if (mineCooldown <= 0) {
+                client.options.keyAttack.setDown(true);
+                autoDriving = true;
+                if (messageCooldown <= 0) {
+                    player.sendSystemMessage(Component.literal(
+                            "§a[AutoSweep] 挖矿目标: " + mineTarget.getX() + "," + mineTarget.getY() + "," + mineTarget.getZ()));
+                    messageCooldown = 40;
+                }
+            }
+        }
+    }
+
+    private static boolean isMineTarget(BlockState st) {
+        return st.is(BlockTags.COAL_ORES)
+                || st.is(BlockTags.IRON_ORES)
+                || st.is(BlockTags.COPPER_ORES)
+                || st.is(BlockTags.GOLD_ORES)
+                || st.is(BlockTags.REDSTONE_ORES)
+                || st.is(BlockTags.LAPIS_ORES)
+                || st.is(BlockTags.DIAMOND_ORES)
+                || st.is(BlockTags.EMERALD_ORES)
+                || st.is(Blocks.ANCIENT_DEBRIS);
+    }
+
+    private static BlockPos findNearestMineTarget(Minecraft client, LocalPlayer player, BlockPos origin, int r) {
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (BlockPos pos : BlockPos.betweenClosed(
+                origin.getX() - r, origin.getY() - 4, origin.getZ() - r,
+                origin.getX() + r, origin.getY() + 4, origin.getZ() + r)) {
+            BlockState st = client.level.getBlockState(pos);
+            if (!isMineTarget(st)) continue;
+            double d = player.distanceToSqr(Vec3.atCenterOf(pos));
+            if (d < bestDist) {
+                bestDist = d;
+                best = pos.immutable();
+            }
+        }
+        return best;
+    }
+
+    private static void setForwardWithSprint(Minecraft client, LocalPlayer player, boolean forward) {
+        if (forward) {
+            client.options.keyUp.setDown(true);
+            client.options.keySprint.setDown(player.getFoodData().getFoodLevel() > 6);
+            autoDriving = true;
+        } else {
+            stopMoving(client);
+        }
+        client.options.keyJump.setDown(false);
+    }
+
+    private static void faceToward(LocalPlayer player, double dx, double dy, double dz) {
+        double horizSq = dx * dx + dz * dz;
+        float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
+        float deltaYaw = Mth.wrapDegrees(targetYaw - player.getYRot());
+        player.setYRot(player.getYRot() + Mth.clamp(deltaYaw, -8.0F, 8.0F));
+
+        if (horizSq > 0.01) {
+            float targetPitch = (float) (-(Math.toDegrees(Math.atan2(dy, Math.sqrt(horizSq)))));
+            player.setXRot(player.getXRot() + Mth.clamp(targetPitch - player.getXRot(), -2.0F, 2.0F));
+        }
     }
 
     private static boolean isPassedTarget(LocalPlayer player, BlockPos target) {
         if (plan == null) return false;
         double pCoord = (plan.axis == 0) ? player.getX() : player.getZ();
         double tCoord = (plan.axis == 0) ? target.getX() + 0.5 : target.getZ() + 0.5;
-        double diff = (pCoord - tCoord) * plan.dir;
-        return diff > 1.6;
+        return (pCoord - tCoord) * plan.dir > 1.6;
     }
 
     private static BlockPos pickStrictNextTarget(LocalPlayer player) {
@@ -420,24 +581,19 @@ public class AutoSweepClient implements ClientModInitializer {
         while (plan.rowIndex < plan.rows.size()) {
             Row row = plan.rows.get(plan.rowIndex);
 
-            // 把当前排里已经走过/身后的点直接标记为已访问，防止回头
             for (BlockPos s : row.sites) {
                 if (plan.visited.contains(s)) continue;
-                if (isBehindInRow(player, s)) {
-                    plan.visited.add(s);
-                }
+                if (isBehindInRow(player, s)) plan.visited.add(s);
             }
 
             BlockPos nextInRow = null;
             if (plan.dir > 0) {
-                // 找当前排里还没访问且最小的坐标
                 for (BlockPos s : row.sites) {
                     if (plan.visited.contains(s)) continue;
                     nextInRow = s;
                     break;
                 }
             } else {
-                // 反向，找当前排里还没访问且最大的坐标
                 for (int i = row.sites.size() - 1; i >= 0; i--) {
                     BlockPos s = row.sites.get(i);
                     if (plan.visited.contains(s)) continue;
@@ -446,11 +602,8 @@ public class AutoSweepClient implements ClientModInitializer {
                 }
             }
 
-            if (nextInRow != null) {
-                return nextInRow;
-            }
+            if (nextInRow != null) return nextInRow;
 
-            // 当前排扫完，严格进入下一排并掉头
             plan.rowIndex++;
             plan.dir = -plan.dir;
         }
@@ -477,6 +630,7 @@ public class AutoSweepClient implements ClientModInitializer {
         Config.save();
         plan = null;
         currentTarget = null;
+        resumePos = null;
         client.player.sendSystemMessage(Component.literal(
                 "§a[AutoSweep] 角点1: " + Config.x1 + "," + Config.y1 + "," + Config.z1));
     }
@@ -489,11 +643,14 @@ public class AutoSweepClient implements ClientModInitializer {
         Config.y2 = layerY;
         Config.z2 = p.getZ();
         Config.manualSelection = true;
+        Config.forceAlongX = true;
+        Config.enabled = true;
         Config.save();
         plan = null;
         currentTarget = null;
+        resumePos = null;
         client.player.sendSystemMessage(Component.literal(
-                "§a[AutoSweep] 角点2: " + Config.x2 + "," + Config.y2 + "," + Config.z2));
+                "§a[AutoSweep] 角点2: " + Config.x2 + "," + Config.y2 + "," + Config.z2 + " §b→ 已自动从X轴开始扫田"));
     }
 
     private static int resolveLayerY(Minecraft client, BlockPos p) {
@@ -553,6 +710,7 @@ public class AutoSweepClient implements ClientModInitializer {
     private static void resetSweep(Minecraft client) {
         plan = null;
         currentTarget = null;
+        resumePos = null;
         blockedTicks = 0;
         avoidTicks = 0;
         pauseTicks = 0;
@@ -568,15 +726,17 @@ public class AutoSweepClient implements ClientModInitializer {
         autoDriving = false;
     }
 
+    private static void releaseAttack(Minecraft client) {
+        client.options.keyAttack.setDown(false);
+    }
+
     private static SweepPlan buildPlan(Minecraft client, LocalPlayer player, int layerY) {
         int minX = Math.min(Config.x1, Config.x2);
         int maxX = Math.max(Config.x1, Config.x2);
         int minZ = Math.min(Config.z1, Config.z2);
         int maxZ = Math.max(Config.z1, Config.z2);
 
-        float yaw = Mth.wrapDegrees(player.getYRot());
-        float absYaw = Math.abs(yaw);
-        boolean alongX = absYaw >= 45 && absYaw <= 135;
+        boolean alongX = Config.forceAlongX;
 
         SweepPlan p = new SweepPlan();
         p.layerY = layerY;
@@ -638,7 +798,7 @@ public class AutoSweepClient implements ClientModInitializer {
         for (int i = 0; i < size; i++) {
             ItemStack stack = inv.getItem(i);
             if (stack.isEmpty()) return true;
-            if (stack.is(Items.NETHER_WART) && stack.getCount() < stack.getMaxStackSize()) return true;
+            if (stack.getCount() < stack.getMaxStackSize()) return true;
         }
         return false;
     }
@@ -650,6 +810,9 @@ public class AutoSweepClient implements ClientModInitializer {
         public static boolean pauseWhenFull = true;
         public static boolean highlightDrops = true;
         public static boolean onlyNetherWart = true;
+        public static boolean forceAlongX = true;
+        public static float targetPitch = 26.0F;
+        public static boolean mineEnabled = false;
 
         public static boolean hasSelection() {
             return manualSelection && (x1 != 0 || z1 != 0 || x2 != 0 || z2 != 0);
@@ -682,6 +845,9 @@ public class AutoSweepClient implements ClientModInitializer {
                 pauseWhenFull = Boolean.parseBoolean(prop.getProperty("pauseWhenFull", "true"));
                 highlightDrops = Boolean.parseBoolean(prop.getProperty("highlightDrops", "true"));
                 onlyNetherWart = Boolean.parseBoolean(prop.getProperty("onlyNetherWart", "true"));
+                forceAlongX = Boolean.parseBoolean(prop.getProperty("forceAlongX", "true"));
+                targetPitch = Float.parseFloat(prop.getProperty("targetPitch", "26.0"));
+                mineEnabled = Boolean.parseBoolean(prop.getProperty("mineEnabled", "false"));
             } catch (Exception ignored) {
             }
         }
@@ -700,6 +866,9 @@ public class AutoSweepClient implements ClientModInitializer {
             prop.setProperty("pauseWhenFull", String.valueOf(pauseWhenFull));
             prop.setProperty("highlightDrops", String.valueOf(highlightDrops));
             prop.setProperty("onlyNetherWart", String.valueOf(onlyNetherWart));
+            prop.setProperty("forceAlongX", String.valueOf(forceAlongX));
+            prop.setProperty("targetPitch", String.valueOf(targetPitch));
+            prop.setProperty("mineEnabled", String.valueOf(mineEnabled));
             try {
                 Files.createDirectories(p.getParent());
                 try (OutputStream out = Files.newOutputStream(p)) {
@@ -731,13 +900,26 @@ public class AutoSweepClient implements ClientModInitializer {
             ).bounds(cx - 110, y, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
-                    Component.literal("满包自动暂停: " + (Config.pauseWhenFull ? "§a开" : "§c关")),
+                    Component.literal("自动挖矿: " + (Config.mineEnabled ? "§a开" : "§c关")),
+                    b -> {
+                        Config.mineEnabled = !Config.mineEnabled;
+                        if (!Config.mineEnabled) {
+                            mineTarget = null;
+                            releaseAttack(Minecraft.getInstance());
+                        }
+                        Config.save();
+                        b.setMessage(Component.literal("自动挖矿: " + (Config.mineEnabled ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y + 24, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("满包自动暂停+断点恢复: " + (Config.pauseWhenFull ? "§a开" : "§c关")),
                     b -> {
                         Config.pauseWhenFull = !Config.pauseWhenFull;
                         Config.save();
-                        b.setMessage(Component.literal("满包自动暂停: " + (Config.pauseWhenFull ? "§a开" : "§c关")));
+                        b.setMessage(Component.literal("满包自动暂停+断点恢复: " + (Config.pauseWhenFull ? "§a开" : "§c关")));
                     }
-            ).bounds(cx - 110, y + 24, 220, 20).build());
+            ).bounds(cx - 110, y + 48, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("高亮可见掉落物: " + (Config.highlightDrops ? "§a开" : "§c关")),
@@ -746,7 +928,7 @@ public class AutoSweepClient implements ClientModInitializer {
                         Config.save();
                         b.setMessage(Component.literal("高亮可见掉落物: " + (Config.highlightDrops ? "§a开" : "§c关")));
                     }
-            ).bounds(cx - 110, y + 48, 220, 20).build());
+            ).bounds(cx - 110, y + 72, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("设当前为角点1"),
@@ -754,15 +936,15 @@ public class AutoSweepClient implements ClientModInitializer {
                         setPos1(Minecraft.getInstance());
                         b.setMessage(Component.literal("§a角点1已设"));
                     }
-            ).bounds(cx - 110, y + 84, 220, 20).build());
+            ).bounds(cx - 110, y + 108, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
-                    Component.literal("设当前为角点2"),
+                    Component.literal("设当前为角点2并自动开扫"),
                     b -> {
                         setPos2(Minecraft.getInstance());
-                        b.setMessage(Component.literal("§a角点2已设"));
+                        b.setMessage(Component.literal("§a角点2已设，开始X轴扫田"));
                     }
-            ).bounds(cx - 110, y + 108, 220, 20).build());
+            ).bounds(cx - 110, y + 132, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("清除选区"),
@@ -772,12 +954,12 @@ public class AutoSweepClient implements ClientModInitializer {
                         currentTarget = null;
                         b.setMessage(Component.literal("§a已清除选区"));
                     }
-            ).bounds(cx - 110, y + 132, 220, 20).build());
+            ).bounds(cx - 110, y + 156, 220, 20).build());
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("完成"),
                     b -> this.onClose()
-            ).bounds(cx - 110, y + 166, 220, 20).build());
+            ).bounds(cx - 110, y + 190, 220, 20).build());
         }
     }
 }
