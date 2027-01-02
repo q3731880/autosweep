@@ -66,6 +66,7 @@ public class AutoSweepClient implements ClientModInitializer {
     private static BlockPos mineTarget = null;
     private static BlockPos lastMineBlock = null;
     private static int mineCooldown = 0;
+    private static int mineMessageCooldown = 0;
 
     private static boolean strafeLeft = false;
     private static boolean strafeRight = false;
@@ -97,7 +98,7 @@ public class AutoSweepClient implements ClientModInitializer {
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autosweep")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("2.2.1");
+                .orElse("2.3.0");
     }
 
     @Override
@@ -130,7 +131,7 @@ public class AutoSweepClient implements ClientModInitializer {
                         ? "§a选区 (" + Config.x1 + "," + Config.z1 + ")→(" + Config.x2 + "," + Config.z2 + ")"
                         : "§e未设选区(V角1/B角2)";
                 client.player.sendSystemMessage(Component.literal(
-                        "§a[AutoSweep] v" + modVersion() + " 加载成功！G扫田/O设置/V1/B2/R重置/M挖矿；" + sel));
+                        "§a[AutoSweep] v" + modVersion() + " 加载成功！G扫田/O设置/V1/B2/R重置/M挖矿开关；" + sel));
             }
         });
 
@@ -196,6 +197,7 @@ public class AutoSweepClient implements ClientModInitializer {
 
             if (messageCooldown > 0) messageCooldown--;
             if (mineCooldown > 0) mineCooldown--;
+            if (mineMessageCooldown > 0) mineMessageCooldown--;
 
             if (client.gui.screen() == null) {
                 if (toggleKey != null) {
@@ -229,6 +231,10 @@ public class AutoSweepClient implements ClientModInitializer {
                         Config.mineEnabled = !Config.mineEnabled;
                         if (!Config.mineEnabled) {
                             stopAutoMine(client);
+                        } else {
+                            mineTarget = null;
+                            blockedTicks = 0;
+                            avoidTicks = 0;
                         }
                         Config.save();
                         player.sendSystemMessage(Component.literal(
@@ -471,9 +477,9 @@ public class AutoSweepClient implements ClientModInitializer {
         if (!main.is(ItemTags.PICKAXES)) {
             stopMoving(client);
             stopAutoMine(client);
-            if (messageCooldown <= 0) {
+            if (mineMessageCooldown <= 0) {
                 player.sendSystemMessage(Component.literal("§c[AutoSweep] 自动挖矿需要主手拿镐子。"));
-                messageCooldown = 100;
+                mineMessageCooldown = 100;
             }
             return;
         }
@@ -493,16 +499,16 @@ public class AutoSweepClient implements ClientModInitializer {
             if (mineTarget == null) {
                 stopMoving(client);
                 stopAutoMine(client);
-                if (messageCooldown <= 0) {
-                    player.sendSystemMessage(Component.literal("§e[AutoSweep] 附近没找到矿石。"));
-                    messageCooldown = 80;
+                if (mineMessageCooldown <= 0) {
+                    player.sendSystemMessage(Component.literal("§e[AutoSweep] 附近没找到可选矿物（按O检查矿物选择）。"));
+                    mineMessageCooldown = 80;
                 }
                 return;
             }
-            if (messageCooldown <= 0) {
+            if (mineMessageCooldown <= 0) {
                 player.sendSystemMessage(Component.literal(
                         "§a[AutoSweep] 挖矿目标: " + mineTarget.getX() + "," + mineTarget.getY() + "," + mineTarget.getZ()));
-                messageCooldown = 40;
+                mineMessageCooldown = 40;
             }
         }
 
@@ -566,17 +572,28 @@ public class AutoSweepClient implements ClientModInitializer {
     }
 
     private static boolean isMineTarget(BlockState st) {
-        if (st.is(Blocks.ANCIENT_DEBRIS)) return true;
         String path = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
-        return path.contains("_ore");
+
+        if (Config.mineOre) {
+            if (path.equals("ancient_debris") || path.contains("_ore")) return true;
+        }
+        if (Config.mineStone) {
+            if (path.equals("stone") || path.equals("cobblestone")
+                    || path.equals("deepslate") || path.equals("cobbled_deepslate")) return true;
+        }
+        if (Config.mineTuff && path.equals("tuff")) return true;
+        if (Config.mineNetherrack && path.equals("netherrack")) return true;
+        if (Config.mineEndStone && path.equals("end_stone")) return true;
+
+        return false;
     }
 
     private static BlockPos findNearestMineTarget(Minecraft client, LocalPlayer player, BlockPos origin, int r) {
         BlockPos best = null;
         double bestDist = Double.MAX_VALUE;
         for (BlockPos pos : BlockPos.betweenClosed(
-                origin.getX() - r, origin.getY() - 4, origin.getZ() - r,
-                origin.getX() + r, origin.getY() + 4, origin.getZ() + r)) {
+                origin.getX() - r, origin.getY() - 5, origin.getZ() - r,
+                origin.getX() + r, origin.getY() + 5, origin.getZ() + r)) {
             BlockState st = client.level.getBlockState(pos);
             if (!isMineTarget(st)) continue;
             double d = player.distanceToSqr(Vec3.atCenterOf(pos));
@@ -873,6 +890,11 @@ public class AutoSweepClient implements ClientModInitializer {
         public static boolean forceAlongX = true;
         public static float targetPitch = 26.0F;
         public static boolean mineEnabled = false;
+        public static boolean mineOre = true;
+        public static boolean mineStone = true;
+        public static boolean mineTuff = true;
+        public static boolean mineNetherrack = false;
+        public static boolean mineEndStone = false;
 
         public static boolean hasSelection() {
             return manualSelection && (x1 != 0 || z1 != 0 || x2 != 0 || z2 != 0);
@@ -909,6 +931,11 @@ public class AutoSweepClient implements ClientModInitializer {
                 forceAlongX = Boolean.parseBoolean(prop.getProperty("forceAlongX", "true"));
                 targetPitch = Float.parseFloat(prop.getProperty("targetPitch", "26.0"));
                 mineEnabled = Boolean.parseBoolean(prop.getProperty("mineEnabled", "false"));
+                mineOre = Boolean.parseBoolean(prop.getProperty("mineOre", "true"));
+                mineStone = Boolean.parseBoolean(prop.getProperty("mineStone", "true"));
+                mineTuff = Boolean.parseBoolean(prop.getProperty("mineTuff", "true"));
+                mineNetherrack = Boolean.parseBoolean(prop.getProperty("mineNetherrack", "false"));
+                mineEndStone = Boolean.parseBoolean(prop.getProperty("mineEndStone", "false"));
             } catch (Exception ignored) {
             }
         }
@@ -931,6 +958,11 @@ public class AutoSweepClient implements ClientModInitializer {
             prop.setProperty("forceAlongX", String.valueOf(forceAlongX));
             prop.setProperty("targetPitch", String.valueOf(targetPitch));
             prop.setProperty("mineEnabled", String.valueOf(mineEnabled));
+            prop.setProperty("mineOre", String.valueOf(mineOre));
+            prop.setProperty("mineStone", String.valueOf(mineStone));
+            prop.setProperty("mineTuff", String.valueOf(mineTuff));
+            prop.setProperty("mineNetherrack", String.valueOf(mineNetherrack));
+            prop.setProperty("mineEndStone", String.valueOf(mineEndStone));
             try {
                 Files.createDirectories(p.getParent());
                 try (OutputStream out = Files.newOutputStream(p)) {
@@ -949,7 +981,7 @@ public class AutoSweepClient implements ClientModInitializer {
         @Override
         protected void init() {
             int cx = this.width / 2;
-            int y = this.height / 4;
+            int y = 20;
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("扫田: " + (Config.enabled ? "§a开" : "§c关")),
@@ -960,27 +992,78 @@ public class AutoSweepClient implements ClientModInitializer {
                         b.setMessage(Component.literal("扫田: " + (Config.enabled ? "§a开" : "§c关")));
                     }
             ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
 
             this.addRenderableWidget(Button.builder(
-                    Component.literal("自动挖矿: " + (Config.mineEnabled ? "§a开" : "§c关")),
+                    Component.literal("自动挖矿(M): " + (Config.mineEnabled ? "§a开" : "§c关")),
                     b -> {
                         Config.mineEnabled = !Config.mineEnabled;
-                        if (!Config.mineEnabled) {
-                            stopAutoMine(Minecraft.getInstance());
-                        }
+                        if (!Config.mineEnabled) stopAutoMine(Minecraft.getInstance());
                         Config.save();
-                        b.setMessage(Component.literal("自动挖矿: " + (Config.mineEnabled ? "§a开" : "§c关")));
+                        b.setMessage(Component.literal("自动挖矿(M): " + (Config.mineEnabled ? "§a开" : "§c关")));
                     }
-            ).bounds(cx - 110, y + 24, 220, 20).build());
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
 
             this.addRenderableWidget(Button.builder(
-                    Component.literal("满包自动暂停+断点恢复: " + (Config.pauseWhenFull ? "§a开" : "§c关")),
+                    Component.literal("挖矿石(煤铁铜等): " + (Config.mineOre ? "§a开" : "§c关")),
+                    b -> {
+                        Config.mineOre = !Config.mineOre;
+                        Config.save();
+                        b.setMessage(Component.literal("挖矿石(煤铁铜等): " + (Config.mineOre ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("挖石头/圆石/深板岩: " + (Config.mineStone ? "§a开" : "§c关")),
+                    b -> {
+                        Config.mineStone = !Config.mineStone;
+                        Config.save();
+                        b.setMessage(Component.literal("挖石头/圆石/深板岩: " + (Config.mineStone ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("挖凝灰岩: " + (Config.mineTuff ? "§a开" : "§c关")),
+                    b -> {
+                        Config.mineTuff = !Config.mineTuff;
+                        Config.save();
+                        b.setMessage(Component.literal("挖凝灰岩: " + (Config.mineTuff ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("挖下界岩: " + (Config.mineNetherrack ? "§a开" : "§c关")),
+                    b -> {
+                        Config.mineNetherrack = !Config.mineNetherrack;
+                        Config.save();
+                        b.setMessage(Component.literal("挖下界岩: " + (Config.mineNetherrack ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("挖末地石: " + (Config.mineEndStone ? "§a开" : "§c关")),
+                    b -> {
+                        Config.mineEndStone = !Config.mineEndStone;
+                        Config.save();
+                        b.setMessage(Component.literal("挖末地石: " + (Config.mineEndStone ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("满包自动暂停+断点: " + (Config.pauseWhenFull ? "§a开" : "§c关")),
                     b -> {
                         Config.pauseWhenFull = !Config.pauseWhenFull;
                         Config.save();
-                        b.setMessage(Component.literal("满包自动暂停+断点恢复: " + (Config.pauseWhenFull ? "§a开" : "§c关")));
+                        b.setMessage(Component.literal("满包自动暂停+断点: " + (Config.pauseWhenFull ? "§a开" : "§c关")));
                     }
-            ).bounds(cx - 110, y + 48, 220, 20).build());
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("高亮可见掉落物: " + (Config.highlightDrops ? "§a开" : "§c关")),
@@ -989,23 +1072,26 @@ public class AutoSweepClient implements ClientModInitializer {
                         Config.save();
                         b.setMessage(Component.literal("高亮可见掉落物: " + (Config.highlightDrops ? "§a开" : "§c关")));
                     }
-            ).bounds(cx - 110, y + 72, 220, 20).build());
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
 
             this.addRenderableWidget(Button.builder(
-                    Component.literal("设当前为角点1"),
+                    Component.literal("设当前为角点1(V)"),
                     b -> {
                         setPos1(Minecraft.getInstance());
                         b.setMessage(Component.literal("§a角点1已设"));
                     }
-            ).bounds(cx - 110, y + 108, 220, 20).build());
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
 
             this.addRenderableWidget(Button.builder(
-                    Component.literal("设当前为角点2并自动开扫"),
+                    Component.literal("设当前为角点2并开扫(B)"),
                     b -> {
                         setPos2(Minecraft.getInstance());
                         b.setMessage(Component.literal("§a角点2已设，开始X轴扫田"));
                     }
-            ).bounds(cx - 110, y + 132, 220, 20).build());
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("清除选区"),
@@ -1015,12 +1101,13 @@ public class AutoSweepClient implements ClientModInitializer {
                         currentTarget = null;
                         b.setMessage(Component.literal("§a已清除选区"));
                     }
-            ).bounds(cx - 110, y + 156, 220, 20).build());
+            ).bounds(cx - 110, y, 220, 20).build());
+            y += 24;
 
             this.addRenderableWidget(Button.builder(
                     Component.literal("完成"),
                     b -> this.onClose()
-            ).bounds(cx - 110, y + 190, 220, 20).build());
+            ).bounds(cx - 110, y, 220, 20).build());
         }
     }
 }
