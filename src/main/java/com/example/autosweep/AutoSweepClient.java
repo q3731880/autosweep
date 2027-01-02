@@ -96,7 +96,7 @@ public class AutoSweepClient implements ClientModInitializer {
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autosweep")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("2.4.0");
+                .orElse("2.4.1");
     }
 
     @Override
@@ -451,7 +451,7 @@ public class AutoSweepClient implements ClientModInitializer {
     }
 
     private static void handleAutoEat(Minecraft client, LocalPlayer player) {
-        if (player.getFoodData().getFoodLevel() < 18) {
+        if (player.getFoodData().getFoodLevel() <= 0) {
             ItemStack off = player.getOffhandItem();
             if (!off.isEmpty() && off.has(DataComponents.FOOD)) {
                 client.options.keyUse.setDown(true);
