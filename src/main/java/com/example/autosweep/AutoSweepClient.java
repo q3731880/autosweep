@@ -14,6 +14,7 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
@@ -61,8 +62,13 @@ public class AutoSweepClient implements ClientModInitializer {
 
     private static Vec3 resumePos = null;
     private static boolean autoEating = false;
+
     private static BlockPos mineTarget = null;
+    private static BlockPos lastMineBlock = null;
     private static int mineCooldown = 0;
+
+    private static boolean strafeLeft = false;
+    private static boolean strafeRight = false;
 
     private static class Row {
         final int rowCoord;
@@ -91,7 +97,7 @@ public class AutoSweepClient implements ClientModInitializer {
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autosweep")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("2.2.0");
+                .orElse("2.2.1");
     }
 
     @Override
@@ -222,8 +228,7 @@ public class AutoSweepClient implements ClientModInitializer {
                     while (mineKey.consumeClick()) {
                         Config.mineEnabled = !Config.mineEnabled;
                         if (!Config.mineEnabled) {
-                            mineTarget = null;
-                            client.options.keyAttack.setDown(false);
+                            stopAutoMine(client);
                         }
                         Config.save();
                         player.sendSystemMessage(Component.literal(
@@ -234,7 +239,7 @@ public class AutoSweepClient implements ClientModInitializer {
 
             if (client.gui.screen() != null || player.isSpectator() || player.isDeadOrDying()) {
                 stopMoving(client);
-                releaseAttack(client);
+                stopAutoMine(client);
                 return;
             }
 
@@ -258,12 +263,13 @@ public class AutoSweepClient implements ClientModInitializer {
             if (Config.mineEnabled) {
                 handleAutoMine(client, player);
                 return;
+            } else {
+                stopAutoMine(client);
             }
 
             if (!Config.enabled) {
                 pausedByFull = false;
                 stopMoving(client);
-                releaseAttack(client);
                 return;
             }
 
@@ -298,7 +304,6 @@ public class AutoSweepClient implements ClientModInitializer {
                     }
                 }
                 stopMoving(client);
-                releaseAttack(client);
                 return;
             }
 
@@ -465,7 +470,7 @@ public class AutoSweepClient implements ClientModInitializer {
         ItemStack main = player.getMainHandItem();
         if (!main.is(ItemTags.PICKAXES)) {
             stopMoving(client);
-            releaseAttack(client);
+            stopAutoMine(client);
             if (messageCooldown <= 0) {
                 player.sendSystemMessage(Component.literal("§c[AutoSweep] 自动挖矿需要主手拿镐子。"));
                 messageCooldown = 100;
@@ -473,18 +478,32 @@ public class AutoSweepClient implements ClientModInitializer {
             return;
         }
 
+        if (client.gameMode == null) return;
+
         int r = (int) Config.scanRadius;
         BlockPos origin = player.blockPosition();
 
-        if (mineTarget == null || !isMineTarget(client.level.getBlockState(mineTarget))
-                || mineTarget.distSqr(origin) > (double) r * r) {
-            mineTarget = findNearestMineTarget(client, player, origin, r);
+        if (mineTarget != null && (!isMineTarget(client.level.getBlockState(mineTarget))
+                || mineTarget.distSqr(origin) > (double) r * r)) {
+            stopAutoMine(client);
         }
 
         if (mineTarget == null) {
-            stopMoving(client);
-            releaseAttack(client);
-            return;
+            mineTarget = findNearestMineTarget(client, player, origin, r);
+            if (mineTarget == null) {
+                stopMoving(client);
+                stopAutoMine(client);
+                if (messageCooldown <= 0) {
+                    player.sendSystemMessage(Component.literal("§e[AutoSweep] 附近没找到矿石。"));
+                    messageCooldown = 80;
+                }
+                return;
+            }
+            if (messageCooldown <= 0) {
+                player.sendSystemMessage(Component.literal(
+                        "§a[AutoSweep] 挖矿目标: " + mineTarget.getX() + "," + mineTarget.getY() + "," + mineTarget.getZ()));
+                messageCooldown = 40;
+            }
         }
 
         Vec3 center = Vec3.atCenterOf(mineTarget);
@@ -496,20 +515,54 @@ public class AutoSweepClient implements ClientModInitializer {
         faceToward(player, dx, dy, dz);
 
         if (dist > 4.2) {
-            setForwardWithSprint(client, player, true);
-            releaseAttack(client);
+            stopAutoMine(client);
+            client.options.keyUp.setDown(true);
+            client.options.keySprint.setDown(player.getFoodData().getFoodLevel() > 6);
+            client.options.keyJump.setDown(false);
+            autoDriving = true;
+
+            if (player.horizontalCollision && player.onGround()) {
+                blockedTicks++;
+                if (avoidTicks <= 0 && blockedTicks >= 6) {
+                    avoidTicks = 18;
+                    avoidSign = -avoidSign;
+                    blockedTicks = 0;
+                }
+            } else {
+                blockedTicks = Math.max(0, blockedTicks - 1);
+            }
+            if (avoidTicks > 0) {
+                avoidTicks--;
+                setStrafe(client, avoidSign);
+            } else {
+                clearStrafe(client);
+            }
         } else {
             stopMoving(client);
-            if (mineCooldown <= 0) {
-                client.options.keyAttack.setDown(true);
-                autoDriving = true;
-                if (messageCooldown <= 0) {
-                    player.sendSystemMessage(Component.literal(
-                            "§a[AutoSweep] 挖矿目标: " + mineTarget.getX() + "," + mineTarget.getY() + "," + mineTarget.getZ()));
-                    messageCooldown = 40;
-                }
+            clearStrafe(client);
+
+            Direction dir = calculateDirection(center, player);
+            if (!mineTarget.equals(lastMineBlock)) {
+                client.gameMode.stopDestroyBlock();
+                client.gameMode.startDestroyBlock(mineTarget, dir);
+                lastMineBlock = mineTarget.immutable();
+            } else {
+                client.gameMode.continueDestroyBlock(mineTarget, dir);
             }
         }
+    }
+
+    private static Direction calculateDirection(Vec3 center, LocalPlayer player) {
+        double eyeY = player.getY() + player.getEyeHeight();
+        double dx = center.x - player.getX();
+        double dy = center.y - eyeY;
+        double dz = center.z - player.getZ();
+        double ax = Math.abs(dx);
+        double ay = Math.abs(dy);
+        double az = Math.abs(dz);
+        if (ax >= ay && ax >= az) return dx > 0 ? Direction.EAST : Direction.WEST;
+        if (az >= ax && az >= ay) return dz > 0 ? Direction.SOUTH : Direction.NORTH;
+        return dy > 0 ? Direction.UP : Direction.DOWN;
     }
 
     private static boolean isMineTarget(BlockState st) {
@@ -535,15 +588,34 @@ public class AutoSweepClient implements ClientModInitializer {
         return best;
     }
 
-    private static void setForwardWithSprint(Minecraft client, LocalPlayer player, boolean forward) {
-        if (forward) {
-            client.options.keyUp.setDown(true);
-            client.options.keySprint.setDown(player.getFoodData().getFoodLevel() > 6);
-            autoDriving = true;
-        } else {
-            stopMoving(client);
+    private static void stopAutoMine(Minecraft client) {
+        if (client.gameMode != null && lastMineBlock != null) {
+            client.gameMode.stopDestroyBlock();
         }
-        client.options.keyJump.setDown(false);
+        lastMineBlock = null;
+        mineTarget = null;
+    }
+
+    private static void setStrafe(Minecraft client, int dir) {
+        clearStrafe(client);
+        if (dir > 0) {
+            client.options.keyRight.setDown(true);
+            strafeRight = true;
+        } else {
+            client.options.keyLeft.setDown(true);
+            strafeLeft = true;
+        }
+    }
+
+    private static void clearStrafe(Minecraft client) {
+        if (strafeLeft) {
+            client.options.keyLeft.setDown(false);
+            strafeLeft = false;
+        }
+        if (strafeRight) {
+            client.options.keyRight.setDown(false);
+            strafeRight = false;
+        }
     }
 
     private static void faceToward(LocalPlayer player, double dx, double dy, double dz) {
@@ -713,11 +785,8 @@ public class AutoSweepClient implements ClientModInitializer {
             client.options.keySprint.setDown(false);
             client.options.keyJump.setDown(false);
         }
+        clearStrafe(client);
         autoDriving = false;
-    }
-
-    private static void releaseAttack(Minecraft client) {
-        client.options.keyAttack.setDown(false);
     }
 
     private static SweepPlan buildPlan(Minecraft client, LocalPlayer player, int layerY) {
@@ -897,8 +966,7 @@ public class AutoSweepClient implements ClientModInitializer {
                     b -> {
                         Config.mineEnabled = !Config.mineEnabled;
                         if (!Config.mineEnabled) {
-                            mineTarget = null;
-                            releaseAttack(Minecraft.getInstance());
+                            stopAutoMine(Minecraft.getInstance());
                         }
                         Config.save();
                         b.setMessage(Component.literal("自动挖矿: " + (Config.mineEnabled ? "§a开" : "§c关")));
