@@ -797,6 +797,7 @@ public class AutoSweepClient implements ClientModInitializer {
         public static boolean enabled = false;
         public static boolean manualSelection = false;
         public static int x1 = 0, y1 = 0, z1 = 0, x2 = 0, y2 = 0, z2 = 0;
+        public static double scanRadius = 16.0;
         public static boolean pauseWhenFull = true;
         public static boolean highlightDrops = true;
         public static boolean onlyNetherWart = true;
@@ -832,6 +833,7 @@ public class AutoSweepClient implements ClientModInitializer {
                 x2 = Integer.parseInt(prop.getProperty("x2", "0"));
                 y2 = Integer.parseInt(prop.getProperty("y2", "0"));
                 z2 = Integer.parseInt(prop.getProperty("z2", "0"));
+                scanRadius = Double.parseDouble(prop.getProperty("scanRadius", "16.0"));
                 pauseWhenFull = Boolean.parseBoolean(prop.getProperty("pauseWhenFull", "true"));
                 highlightDrops = Boolean.parseBoolean(prop.getProperty("highlightDrops", "true"));
                 onlyNetherWart = Boolean.parseBoolean(prop.getProperty("onlyNetherWart", "true"));
@@ -853,6 +855,7 @@ public class AutoSweepClient implements ClientModInitializer {
             prop.setProperty("x2", String.valueOf(x2));
             prop.setProperty("y2", String.valueOf(y2));
             prop.setProperty("z2", String.valueOf(z2));
+            prop.setProperty("scanRadius", String.valueOf(scanRadius));
             prop.setProperty("pauseWhenFull", String.valueOf(pauseWhenFull));
             prop.setProperty("highlightDrops", String.valueOf(highlightDrops));
             prop.setProperty("onlyNetherWart", String.valueOf(onlyNetherWart));
